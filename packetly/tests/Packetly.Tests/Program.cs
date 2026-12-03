@@ -1,6 +1,8 @@
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Packetly.Api;
+using Packetly.Collectors;
 using Packetly.Core;
 using Packetly.Storage;
 
@@ -167,5 +169,214 @@ Check("HostGrouping handles local IPs and registrable domains", () =>
     AssertEqual(HostGrouping.GroupForHost("static.bbc.co.uk", "151.101.0.81"), "bbc.co.uk", "2-part tld");
 });
 
+Check("DnsEventParser and PassiveDnsCache parse IPv4/IPv6 results and ignore type integers", () =>
+{
+    var ips = DnsEventParser.ParseResults("cdn.example.com.", "type: 5 edge.example.com;93.184.216.34;2606:4700::1;127.0.0.1;");
+    AssertEqual(ips.Count, 2, "parsed valid ip count");
+    AssertEqual(ips[0].ToString(), "93.184.216.34", "ipv4 parsed");
+    AssertEqual(ips[1].ToString(), "2606:4700::1", "ipv6 parsed");
+
+    var cache = new PassiveDnsCache(maxEntries: 64);
+    cache.Record("CDN.Example.COM.", "type: 1;93.184.216.34;", 1_700_000_000);
+    AssertTrue(cache.TryGetDomain(IPAddress.Parse("93.184.216.34").GetAddressBytes(), out var dom, 1_700_000_010), "cache hit");
+    AssertEqual(dom, "cdn.example.com", "normalized domain");
+    var pending = cache.DrainPending();
+    AssertEqual(pending.Count, 1, "pending drain count");
+    AssertEqual(cache.DrainPending().Count, 0, "pending cleared");
+});
+
+Check("TrafficRing recovers cleanly after backward clock jump > 30s", () =>
+{
+    var ring = new TrafficRing(300);
+    ring.Add(2000, 123, "1.1.1.1", 443, 6, 100, 50);
+    ring.Add(1000, 123, "1.1.1.1", 443, 6, 200, 60);
+    ring.AdvanceTo(1005);
+    var closed = ring.DrainClosed();
+    AssertTrue(closed.Count >= 2, "expected closed buckets for both 2000 and 1000");
+    AssertTrue(closed.Any(b => b.Ts == 2000), "pre-jump bucket preserved");
+    AssertTrue(closed.Any(b => b.Ts == 1000), "post-jump bucket settled and drained");
+});
+
+Check("ProcessTracker DevicePathToWin32 and OnProcessStart handle synthetic paths", () =>
+{
+    AssertEqual(ProcessTracker.DevicePathToWin32(@"\??\C:\Windows\System32\svchost.exe"), @"C:\Windows\System32\svchost.exe", "nt prefix trimmed");
+    var tracker = new ProcessTracker();
+    tracker.OnProcessStart(999_991, @"C:\Program Files\Demo\demo.exe");
+    AssertEqual(tracker.GetPath(999_991), @"C:\Program Files\Demo\demo.exe", "process start recorded");
+    tracker.OnProcessStop(999_991, 1_700_000_000);
+    AssertEqual(tracker.GetPath(999_991), @"C:\Program Files\Demo\demo.exe", "exit retained briefly");
+    tracker.OnProcessStart(999_991, @"C:\Other\reused.exe");
+    AssertEqual(tracker.GetPath(999_991), @"C:\Other\reused.exe", "reused PID updates path");
+});
+
+Check("MmdbReader reads synthetic IPv4-in-IPv6 and IPv6 records with pointers", () =>
+{
+    var mmdbBytes = BuildTestMmdb();
+    var reader = MmdbReader.FromBytes(mmdbBytes);
+    AssertEqual(reader.IpVersion, 6, "ip_version");
+    AssertEqual(reader.LookupCountry(IPAddress.Parse("1.1.1.1")), "AU", "v4 lookup");
+    AssertEqual(reader.LookupCountry(IPAddress.Parse("2606:4700::1")), "US", "v6 lookup");
+    AssertEqual(reader.LookupCountry(IPAddress.Parse("8.8.8.8")), null, "miss returns null");
+});
+
+Check("Db WAL reader pool handles concurrent reads/writes and Compact", () =>
+{
+    WithTempDb(db =>
+    {
+        long ts = 1_700_000_100;
+        int appId = db.FindOrInsertApp(@"C:\Test\wal.exe", "wal.exe", ts);
+        var host = IPAddress.Parse("93.184.216.34").GetAddressBytes();
+        db.ClaimHostsBatch(new[] { host }, ts);
+        db.UpsertHostnamesBatch(new[] { (host, "example.com", ts) });
+        AssertEqual(db.GetHostname(host), "example.com", "batch hostname upsert");
+
+        Exception? concErr = null;
+        var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+        var tasks = new List<Task>
+        {
+            Task.Run(() =>
+            {
+                try
+                {
+                    int i = 0;
+                    while (!cts.IsCancellationRequested)
+                    {
+                        db.InsertBuckets("traffic_1s", ts + (i++ % 10), new[] { (appId, host, 443, 6, 100L, 50L) });
+                    }
+                }
+                catch (Exception ex) { concErr = ex; }
+            })
+        };
+        for (int r = 0; r < 3; r++)
+        {
+            tasks.Add(Task.Run(() =>
+            {
+                try
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        _ = db.SeriesTotals("traffic_1s", ts - 10, ts + 20);
+                        _ = db.TopHosts("traffic_1s", ts - 10, ts + 20, 10);
+                    }
+                }
+                catch (Exception ex) { concErr = ex; }
+            }));
+        }
+        Task.WaitAll(tasks.ToArray());
+        if (concErr != null) throw concErr;
+
+        var (_, _, afterDb, afterWal) = db.Compact(vacuum: true);
+        AssertTrue(afterDb > 0, "compacted db exists");
+        AssertEqual(afterWal, 0L, "wal truncated after vacuum");
+    });
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
+
+static byte[] BuildTestMmdb()
+{
+    // Build minimal MaxMind DB v2 with ip_version=6, record_size=24:
+    // Routes:
+    //   1.1.1.0/24    (::/96 + 0x01010100/24, bit 96..119 = 1.1.1) -> "AU" (direct)
+    //   2606:4700::/32 -> "US" (via pointer to "US" iso_code record)
+    var nodes = new List<int[]> { new[] { 0, 0 } };
+    int EnsureNode(int cur, int bit)
+    {
+        if (nodes[cur][bit] == 0)
+        {
+            nodes.Add(new[] { 0, 0 });
+            nodes[cur][bit] = nodes.Count - 1;
+        }
+        return nodes[cur][bit];
+    }
+
+    int WalkPrefix(byte[] addr16, int prefixBits)
+    {
+        int cur = 0;
+        for (int i = 0; i < prefixBits - 1; i++)
+        {
+            int b = (addr16[i >> 3] >> (7 - (i & 7))) & 1;
+            cur = EnsureNode(cur, b);
+        }
+        return cur;
+    }
+
+    static byte[] MmdbStr(string s)
+    {
+        var utf = Encoding.UTF8.GetBytes(s);
+        var buf = new List<byte> { (byte)((2 << 5) | utf.Length) };
+        buf.AddRange(utf);
+        return buf.ToArray();
+    }
+
+    static byte[] MmdbMapHeader(int count) => new[] { (byte)((7 << 5) | count) };
+    static byte[] MmdbPointer(int offset) => new[] { (byte)((1 << 5) | ((offset >> 8) & 0x7)), (byte)(offset & 0xFF) };
+
+    var dataSec = new List<byte>();
+    // Offset 0: { "iso_code": "US" }
+    int usCountryOffset = dataSec.Count;
+    dataSec.AddRange(MmdbMapHeader(1));
+    dataSec.AddRange(MmdbStr("iso_code"));
+    dataSec.AddRange(MmdbStr("US"));
+
+    // Offset recUs: { "country": ptr(usCountryOffset) }
+    int recUsOffset = dataSec.Count;
+    dataSec.AddRange(MmdbMapHeader(1));
+    dataSec.AddRange(MmdbStr("country"));
+    dataSec.AddRange(MmdbPointer(usCountryOffset));
+
+    // Offset recAu: { "country": { "iso_code": "AU" } }
+    int recAuOffset = dataSec.Count;
+    dataSec.AddRange(MmdbMapHeader(1));
+    dataSec.AddRange(MmdbStr("country"));
+    dataSec.AddRange(MmdbMapHeader(1));
+    dataSec.AddRange(MmdbStr("iso_code"));
+    dataSec.AddRange(MmdbStr("AU"));
+
+    var auAddr = new byte[16];
+    auAddr[12] = 1; auAddr[13] = 1; auAddr[14] = 1; auAddr[15] = 0;
+    int auLastNode = WalkPrefix(auAddr, 96 + 24);
+    int auLastBit = (auAddr[(96 + 23) >> 3] >> (7 - ((96 + 23) & 7))) & 1;
+
+    var usAddr = IPAddress.Parse("2606:4700::").GetAddressBytes();
+    int usLastNode = WalkPrefix(usAddr, 32);
+    int usLastBit = (usAddr[31 >> 3] >> (7 - (31 & 7))) & 1;
+
+    int nodeCount = nodes.Count;
+    nodes[auLastNode][auLastBit] = nodeCount + 16 + recAuOffset;
+    nodes[usLastNode][usLastBit] = nodeCount + 16 + recUsOffset;
+
+    var file = new List<byte>();
+    for (int n = 0; n < nodeCount; n++)
+    {
+        for (int b = 0; b < 2; b++)
+        {
+            int r = nodes[n][b] == 0 ? nodeCount : nodes[n][b];
+            file.Add((byte)((r >> 16) & 0xFF));
+            file.Add((byte)((r >> 8) & 0xFF));
+            file.Add((byte)(r & 0xFF));
+        }
+    }
+    file.AddRange(new byte[16]); // 16-byte separator
+    file.AddRange(dataSec);
+    file.AddRange(new byte[] { 0xAB, 0xCD, 0xEF });
+    file.AddRange(Encoding.ASCII.GetBytes("MaxMind.com"));
+
+    // Metadata map
+    static void AddMetaUint(List<byte> buf, string k, int v)
+    {
+        buf.AddRange(MmdbStr(k));
+        var be = new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v };
+        buf.Add((byte)((6 << 5) | 4));
+        buf.AddRange(be);
+    }
+    file.AddRange(MmdbMapHeader(4));
+    AddMetaUint(file, "node_count", nodeCount);
+    AddMetaUint(file, "record_size", 24);
+    AddMetaUint(file, "ip_version", 6);
+    file.AddRange(MmdbStr("database_type"));
+    file.AddRange(MmdbStr("Packetly-Test-MMDB"));
+
+    return file.ToArray();
+}

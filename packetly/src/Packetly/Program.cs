@@ -293,7 +293,7 @@ static int UninstallAutostart()
 // ---- shared pipeline startup ----
 
 static (Db Db, TrafficRing Ring, ProcessTracker Tracker, AppRegistry Registry, TrafficWriter Writer,
-         EtwNetworkCollector? Etw, PollCollector? Poll, string UsedMode)
+         PassiveDnsCache DnsCache, EtwNetworkCollector? Etw, PollCollector? Poll, string UsedMode)
 StartPipeline(string dbPath, string mode)
 {
     var db = new Db(dbPath);
@@ -307,7 +307,8 @@ StartPipeline(string dbPath, string mode)
     tracker.Refresh();
     var registry = new AppRegistry(db);
     var ring = new TrafficRing(300);
-    var writer = new TrafficWriter(db, ring, tracker, registry);
+    var dnsCache = new PassiveDnsCache();
+    var writer = new TrafficWriter(db, ring, tracker, registry, dnsCache);
 
     EtwNetworkCollector? etw = null;
     PollCollector? poll = null;
@@ -315,26 +316,13 @@ StartPipeline(string dbPath, string mode)
     if (mode is "auto" or "etw")
     {
         etw = new EtwNetworkCollector();
-        if (etw.Start(writer.OnEvent))
+        if (etw.Start(writer.OnEvent, tracker.OnProcessStart, tracker.OnProcessStop, dnsCache.Record))
         {
-            usedMode = "etw (kernel-network, real-time)";
+            usedMode = etw.ActiveDescription;
         }
         else
         {
             Log($"ETW unavailable: {etw.Error}");
-            // A kernel session can linger after an unclean exit (crash/kill) and block
-            // a fresh start. Stop it once and retry before falling back to polling.
-            var rc = RunPowerShell("logman stop 'NT Kernel Logger' -ets 2>$null; Write-Output ok");
-            Log($"lingering kernel session stop rc={rc}");
-            etw.Dispose();
-            etw = new EtwNetworkCollector();
-            if (etw.Start(writer.OnEvent))
-            {
-                Log("ETW started after clearing lingering kernel session");
-                usedMode = "etw (kernel-network, real-time)";
-                return (db, ring, tracker, registry, writer, etw, poll, usedMode);
-            }
-            Log($"ETW still unavailable: {etw.Error}");
             etw.Dispose();
             etw = null;
             if (mode == "etw") throw new InvalidOperationException("ETW collector required but unavailable");
@@ -349,7 +337,7 @@ StartPipeline(string dbPath, string mode)
         poll.Start(writer.OnEvent);
         usedMode = "poll (forced)";
     }
-    return (db, ring, tracker, registry, writer, etw, poll, usedMode);
+    return (db, ring, tracker, registry, writer, dnsCache, etw, poll, usedMode);
 }
 
 static void StopPipeline(EtwNetworkCollector? etw, PollCollector? poll)
@@ -365,7 +353,7 @@ int RunSmoke(string dbPath, int duration, string mode, bool elevated)
     Console.WriteLine($"Packetly phase-1 smoke | db={Path.GetFullPath(dbPath)} | duration={duration}s");
     Console.WriteLine($"elevated: {elevated}");
 
-    var (db, ring, tracker, registry, writer, etw, poll, usedMode) = StartPipeline(dbPath, mode);
+    var (db, ring, tracker, registry, writer, _, etw, poll, usedMode) = StartPipeline(dbPath, mode);
     Console.WriteLine($"process tracker: {tracker.Count} processes resolved ({tracker.LastDiagnostic})");
     Console.WriteLine($"collector: {usedMode}");
 
@@ -529,7 +517,7 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
     var apiToken = LoadOrCreateApiToken();
     var tokenBytes = Encoding.UTF8.GetBytes(apiToken);
 
-    var (db, _, tracker, registry, writer, etw, poll, usedMode) = StartPipeline(dbPath, mode);
+    var (db, _, tracker, registry, writer, dnsCache, etw, poll, usedMode) = StartPipeline(dbPath, mode);
     Log($"collector: {usedMode}");
     var writeSync = new object();
     var collectorLock = new object();
@@ -561,7 +549,7 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
     });
     builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
     var app = builder.Build();
-    var services = new AppServices(db, writer, tracker, usedMode, elevated, Path.GetFullPath(dbPath), alerts);
+    var services = new AppServices(db, writer, tracker, usedMode, elevated, Path.GetFullPath(dbPath), alerts, geoip);
 
     // Loopback CSRF + bearer token guard on /api/* (allow unauthenticated /api/status)
     app.Use(async (ctx, next) =>
@@ -650,6 +638,24 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
         }
     });
 
+    var dnsFlushLoop = Task.Run(async () =>
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var pending = dnsCache.DrainPending();
+                if (pending.Count > 0)
+                {
+                    lock (writeSync)
+                        db.UpsertHostnamesBatch(pending);
+                }
+            }
+            catch (Exception ex) { Log($"[dns-flush] {ex.Message}"); }
+            try { await Task.Delay(5000, ct); } catch (OperationCanceledException) { break; }
+        }
+    });
+
     var alertsLoop = Task.Run(async () =>
     {
         while (!ct.IsCancellationRequested)
@@ -684,9 +690,9 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
                         if (mode is "auto" or "etw")
                         {
                             etw = new EtwNetworkCollector();
-                            if (etw.Start(writer.OnEvent))
+                            if (etw.Start(writer.OnEvent, tracker.OnProcessStart, tracker.OnProcessStop, dnsCache.Record))
                             {
-                                services.CollectorMode = "etw (kernel-network, real-time)";
+                                services.CollectorMode = etw.ActiveDescription;
                                 Log("collector restarted (etw)");
                             }
                             else
@@ -784,12 +790,12 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
             if (mode is "auto" or "etw")
             {
                 etw = new EtwNetworkCollector();
-                if (etw.Start(writer.OnEvent))
+                if (etw.Start(writer.OnEvent, tracker.OnProcessStart, tracker.OnProcessStop, dnsCache.Record))
                 {
                     poll?.Dispose();
                     poll = null;
                     paused = false;
-                    services.CollectorMode = "etw (kernel-network, real-time)";
+                    services.CollectorMode = etw.ActiveDescription;
                     return "Pause collection";
                 }
                 etw.Dispose();
@@ -874,6 +880,7 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
     }
     await Task.WhenAll(Task.WhenAny(trackerLoop, Task.Delay(3000)), Task.WhenAny(writerLoop, Task.Delay(3000)),
                        Task.WhenAny(aggregatorLoop, Task.Delay(3000)), Task.WhenAny(resolverLoop, Task.Delay(3000)),
+                       Task.WhenAny(dnsFlushLoop, Task.Delay(3000)),
                        Task.WhenAny(alertsLoop, Task.Delay(3000)), Task.WhenAny(geoipLoop, Task.Delay(3000)),
                        Task.WhenAny(watchdog, Task.Delay(3000)));
     try { aggregator.RunCycle(DateTimeOffset.UtcNow.ToUnixTimeSeconds()); } catch { }

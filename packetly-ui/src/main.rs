@@ -707,6 +707,14 @@ struct UiFlags {
     startup_loading: bool,
     geoip_state: Option<bool>,
     geoip_loading: bool,
+    mmdb_loaded: bool,
+    mmdb_type: Option<String>,
+    mmdb_err: Option<String>,
+    mmdb_pending: bool,
+    storage_db_bytes: Option<u64>,
+    storage_wal_bytes: Option<u64>,
+    compact_pending: bool,
+    compact_note: Option<String>,
     quota_err: Option<String>,
 }
 
@@ -1608,16 +1616,77 @@ fn set_startup(enable: bool) -> bool {
     cmd.status().map(|st| st.success()).unwrap_or(false)
 }
 
-fn fetch_geoip_state() -> Option<bool> {
-    fetch_json(&format!("{}/api/settings", API))
-        .ok()
-        .map(|d| d["geoip"].as_bool().unwrap_or(false))
+#[derive(Clone, Default)]
+struct SettingsSnapshot {
+    geoip: bool,
+    mmdb_loaded: bool,
+    mmdb_type: Option<String>,
+    mmdb_err: Option<String>,
+    db_bytes: Option<u64>,
+    wal_bytes: Option<u64>,
 }
 
-fn set_geoip_state(enable: bool) -> Option<bool> {
+fn apply_settings_snapshot(f: &mut UiFlags, st: Option<SettingsSnapshot>) {
+    match st {
+        Some(s) => {
+            f.geoip_state = Some(s.geoip);
+            f.mmdb_loaded = s.mmdb_loaded;
+            f.mmdb_type = s.mmdb_type;
+            f.mmdb_err = s.mmdb_err;
+            f.storage_db_bytes = s.db_bytes;
+            f.storage_wal_bytes = s.wal_bytes;
+        }
+        None => {
+            f.geoip_state = None;
+        }
+    }
+}
+
+fn fetch_settings_state() -> Option<SettingsSnapshot> {
+    let d = fetch_json(&format!("{}/api/settings", API)).ok()?;
+    Some(SettingsSnapshot {
+        geoip: d["geoip"].as_bool().unwrap_or(false),
+        mmdb_loaded: d["geoipMmdbLoaded"].as_bool().unwrap_or(false),
+        mmdb_type: d["geoipMmdbType"].as_str().map(|s| s.to_string()),
+        mmdb_err: d["geoipMmdbError"].as_str().map(|s| s.to_string()),
+        db_bytes: d["storage"]["dbBytes"].as_u64(),
+        wal_bytes: d["storage"]["walBytes"].as_u64(),
+    })
+}
+
+fn set_geoip_state(enable: bool) -> Option<SettingsSnapshot> {
     let body = serde_json::json!({ "geoip": enable });
     api_post_json(&format!("{}/api/settings", API), &body).ok()?;
-    fetch_geoip_state()
+    fetch_settings_state()
+}
+
+fn reload_geoip_mmdb() -> (bool, Option<String>, Option<String>) {
+    match api_post_json(&format!("{}/api/settings/geoip-mmdb", API), &serde_json::json!({})) {
+        Ok(d) => (
+            d["loaded"].as_bool().unwrap_or(false),
+            d["databaseType"].as_str().map(|s| s.to_string()),
+            d["error"].as_str().map(|s| s.to_string()),
+        ),
+        Err(e) => (false, None, Some(e)),
+    }
+}
+
+fn compact_storage() -> Result<(u64, u64, u64, u64), String> {
+    let d = api_post_json(&format!("{}/api/maintenance/compact", API), &serde_json::json!({}))?;
+    Ok((
+        d["beforeDbBytes"].as_u64().unwrap_or(0),
+        d["beforeWalBytes"].as_u64().unwrap_or(0),
+        d["afterDbBytes"].as_u64().unwrap_or(0),
+        d["afterWalBytes"].as_u64().unwrap_or(0),
+    ))
+}
+
+fn open_packetly_data_folder() {
+    let dir = std::env::var("LOCALAPPDATA")
+        .map(|base| std::path::PathBuf::from(base).join("Packetly"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
 }
 
 fn fetch_snapshot(
@@ -7466,9 +7535,9 @@ impl PacketlyApp {
             let flags2 = self.flags.clone();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
-                let st = fetch_geoip_state();
+                let st = fetch_settings_state();
                 let mut f = flags2.lock().unwrap();
-                f.geoip_state = st;
+                apply_settings_snapshot(&mut f, st);
                 f.geoip_loading = false;
                 ctx2.request_repaint();
             });
@@ -7477,7 +7546,7 @@ impl PacketlyApp {
         // Fixed centered position & constant dialog size prevent egui's
         // first-frame Align2::CENTER_CENTER layout jump and async-load resize flicker.
         const DLG_W: f32 = 476.0;
-        const DLG_H: f32 = 382.0;
+        const DLG_H: f32 = 496.0;
         let screen = ctx.screen_rect();
         let pos = egui::pos2(
             (screen.center().x - DLG_W * 0.5)
@@ -7655,11 +7724,130 @@ impl PacketlyApp {
                                 std::thread::spawn(move || {
                                     let st = set_geoip_state(v);
                                     let mut f = flags2.lock().unwrap();
-                                    f.geoip_state = st;
+                                    apply_settings_snapshot(&mut f, st);
                                     f.geoip_loading = false;
                                     ctx2.request_repaint();
                                 });
                             }
+                        }
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(inner_w - 4.0);
+                            let mmdb_lbl = if flags.mmdb_pending {
+                                "Offline MMDB: reloading…".to_string()
+                            } else if flags.mmdb_loaded {
+                                format!(
+                                    "Offline MMDB: loaded ({})",
+                                    flags.mmdb_type.as_deref().unwrap_or("MMDB")
+                                )
+                            } else if let Some(ref err) = flags.mmdb_err {
+                                format!("Offline MMDB error: {}", err)
+                            } else {
+                                "Offline MMDB: not found (geoip.mmdb)".to_string()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(mmdb_lbl)
+                                        .size(11.0)
+                                        .color(if flags.mmdb_loaded { t.text } else { t.dim }),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Open folder").clicked() {
+                                        open_packetly_data_folder();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !flags.mmdb_pending,
+                                            egui::Button::new(egui::RichText::new("Reload").size(11.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        let flags2 = self.flags.clone();
+                                        let ctx2 = ctx.clone();
+                                        {
+                                            let mut f = flags2.lock().unwrap();
+                                            f.mmdb_pending = true;
+                                        }
+                                        std::thread::spawn(move || {
+                                            let (loaded, db_type, err) = reload_geoip_mmdb();
+                                            let mut f = flags2.lock().unwrap();
+                                            f.mmdb_loaded = loaded;
+                                            f.mmdb_type = db_type;
+                                            f.mmdb_err = err;
+                                            f.mmdb_pending = false;
+                                            ctx2.request_repaint();
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        // ---- storage ----
+                        ui.weak(
+                            egui::RichText::new("STORAGE").size(10.5).color(t.dim),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(inner_w - 4.0);
+                            let storage_lbl = match (flags.storage_db_bytes, flags.storage_wal_bytes) {
+                                (Some(db_b), Some(wal_b)) => {
+                                    format!("Database: {}  •  WAL: {}", fmt_b(db_b as f64), fmt_b(wal_b as f64))
+                                }
+                                _ => "Database: checking…".to_string(),
+                            };
+                            ui.weak(egui::RichText::new(storage_lbl).size(11.0).color(t.dim));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn_lbl = if flags.compact_pending {
+                                        "Compacting…"
+                                    } else {
+                                        "Compact DB"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !flags.compact_pending,
+                                            egui::Button::new(egui::RichText::new(btn_lbl).size(11.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        let flags2 = self.flags.clone();
+                                        let ctx2 = ctx.clone();
+                                        {
+                                            let mut f = flags2.lock().unwrap();
+                                            f.compact_pending = true;
+                                            f.compact_note = None;
+                                        }
+                                        std::thread::spawn(move || {
+                                            let res = compact_storage();
+                                            let mut f = flags2.lock().unwrap();
+                                            match res {
+                                                Ok((b_db, b_wal, a_db, a_wal)) => {
+                                                    f.storage_db_bytes = Some(a_db);
+                                                    f.storage_wal_bytes = Some(a_wal);
+                                                    let saved = (b_db + b_wal).saturating_sub(a_db + a_wal);
+                                                    f.compact_note = Some(if saved > 0 {
+                                                        format!("Compacted — reclaimed {}", fmt_b(saved as f64))
+                                                    } else {
+                                                        "Compacted (already optimal)".to_string()
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    f.compact_note = Some(format!("Compact failed: {}", e));
+                                                }
+                                            }
+                                            f.compact_pending = false;
+                                            ctx2.request_repaint();
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                        if let Some(ref note) = flags.compact_note {
+                            ui.weak(egui::RichText::new(note).size(10.5).color(t.dim));
                         }
                         ui.add_space(6.0);
 
@@ -7803,12 +7991,12 @@ fn main() -> eframe::Result {
         }
         std::thread::spawn(move || {
             let ok = query_startup();
-            let geo = fetch_geoip_state();
+            let st = fetch_settings_state();
             {
                 let mut f = flags_bg.lock().unwrap();
                 f.startup_state = Some(ok);
                 f.startup_loading = false;
-                f.geoip_state = geo;
+                apply_settings_snapshot(&mut f, st);
                 f.geoip_loading = false;
             }
             if let Some(c) = ctx_bg.lock().unwrap().as_ref() {

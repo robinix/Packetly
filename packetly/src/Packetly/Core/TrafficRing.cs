@@ -20,11 +20,18 @@ internal sealed class TrafficRing
 
     public TrafficRing(int historySeconds = 300) => _historySeconds = historySeconds;
 
+    private const long ClockJumpBackThresholdSeconds = 30;
+
     public void Add(long ts, int pid, string host, int port, int proto, long inBytes, long outBytes)
     {
         lock (_lock)
         {
-            if (ts < _currentSecond)
+            if (_currentSecond >= 0 && _currentSecond - ts > ClockJumpBackThresholdSeconds)
+            {
+                CloseCurrentLocked();
+                _currentSecond = ts;
+            }
+            else if (ts < _currentSecond)
             {
                 if (!_late.TryGetValue(ts, out var late))
                     _late[ts] = late = new Dictionary<FlowKey, (long, long)>();
@@ -46,7 +53,7 @@ internal sealed class TrafficRing
     {
         lock (_lock)
         {
-            if (_currentSecond >= 0 && nowUtc > _currentSecond)
+            if (_currentSecond >= 0 && (nowUtc > _currentSecond || _currentSecond - nowUtc > ClockJumpBackThresholdSeconds))
             {
                 CloseCurrentLocked();
                 _currentSecond = nowUtc;

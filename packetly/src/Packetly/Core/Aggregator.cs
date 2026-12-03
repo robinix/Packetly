@@ -11,6 +11,8 @@ namespace Packetly.Core;
 internal sealed class Aggregator
 {
     private readonly Db _db;
+    private long _lastPassiveCheckpoint;
+    private long _lastMaintenance;
 
     public Aggregator(Db db) => _db = db;
 
@@ -23,6 +25,19 @@ internal sealed class Aggregator
         _db.Prune("traffic_1s", nowUtc - 48L * 3600);
         _db.Prune("traffic_60s", nowUtc - 62L * 86400);
         _db.Prune("traffic_3600s", nowUtc - 400L * 86400);
+
+        if (nowUtc - _lastMaintenance >= 3600)
+        {
+            _lastMaintenance = nowUtc;
+            _db.PruneOldEvents(nowUtc - 90L * 86400, keepAtLeast: 500);
+            _db.WalCheckpoint(truncate: true);
+            _lastPassiveCheckpoint = nowUtc;
+        }
+        else if (nowUtc - _lastPassiveCheckpoint >= 600)
+        {
+            _lastPassiveCheckpoint = nowUtc;
+            _db.WalCheckpoint(truncate: false);
+        }
     }
 
     private void RollTier(string src, string dst, string watermarkKey, long bucket, long nowUtc)

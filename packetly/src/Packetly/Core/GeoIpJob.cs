@@ -6,24 +6,75 @@ using Packetly.Storage;
 namespace Packetly.Core;
 
 /// <summary>
-/// Opt-in country lookup for remote hosts via ip-api.com's free batch
-/// endpoint (HTTP, no key, 100 public IPv4s per call). OFF by default because
-/// it shares remote-host IPs with a third party. Local/private and IPv6 hosts
-/// are classified locally without leaving the machine. When direct access
-/// fails, retries once through the configured SOCKS5 proxy via SocketsHttpHandler.
+/// Country lookup for remote hosts. Supports:
+///   1. Zero-network local classification (private/loopback/link-local -> "LAN").
+///   2. Optional pure-C# offline MaxMind DB (.mmdb) at %LOCALAPPDATA%\Packetly\geoip.mmdb
+///      (works even when online GeoIP is disabled; resolves both IPv4 and IPv6).
+///   3. Opt-in online batch lookup via ip-api.com (HTTP, 100 public IPv4s per call)
+///      with SOCKS5 fallback via PACKETLY_GEOIP_PROXY.
 /// </summary>
 internal sealed class GeoIpJob
 {
     private const string Endpoint = "http://ip-api.com/batch?fields=status,countryCode,query";
     private readonly Db _db;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly string _mmdbPath;
+    private MmdbReader? _mmdb;
+    private string? _mmdbError;
     private HttpClient? _proxyHttp;
     private string? _proxyKey;
     private long _failUntil;
 
-    public GeoIpJob(Db db) => _db = db;
+    public static string DefaultMmdbPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Packetly",
+        "geoip.mmdb");
 
-    public bool Enabled => _db.GetMetaLong("geoip_enabled", 0) == 1;
+    public GeoIpJob(Db db, string? mmdbPath = null)
+    {
+        _db = db;
+        _mmdbPath = string.IsNullOrWhiteSpace(mmdbPath) ? DefaultMmdbPath : mmdbPath;
+        ReloadMmdb(resetSentinel: false);
+    }
+
+    public bool OnlineEnabled => _db.GetMetaLong("geoip_enabled", 0) == 1;
+    public bool Enabled => OnlineEnabled || MmdbLoaded;
+    public string MmdbPath => _mmdbPath;
+    public bool MmdbLoaded => Volatile.Read(ref _mmdb) != null;
+    public string? MmdbError => _mmdbError;
+
+    public (bool Loaded, string Path, string? DatabaseType, ulong BuildEpoch, string? Error) MmdbInfo()
+    {
+        var r = Volatile.Read(ref _mmdb);
+        return r != null
+            ? (true, _mmdbPath, r.DatabaseType, r.BuildEpoch, null)
+            : (false, _mmdbPath, null, 0, _mmdbError);
+    }
+
+    public (bool Loaded, string Path, string? DatabaseType, ulong BuildEpoch, string? Error, int ResetCount) ReloadMmdb(bool resetSentinel = true)
+    {
+        MmdbReader? next = null;
+        string? err = null;
+        if (File.Exists(_mmdbPath))
+        {
+            try
+            {
+                next = MmdbReader.Open(_mmdbPath);
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+            }
+        }
+        Interlocked.Exchange(ref _mmdb, next);
+        _mmdbError = err;
+
+        int resetCount = 0;
+        if (next != null && resetSentinel)
+            resetCount = _db.ResetSentinelRegions();
+
+        return (next != null, _mmdbPath, next?.DatabaseType, next?.BuildEpoch ?? 0, err, resetCount);
+    }
 
     /// <summary>Strictly parses host:port or socks5[h]://host:port proxy specs,
     /// rejecting whitespace or command flags.</summary>
@@ -55,8 +106,11 @@ internal sealed class GeoIpJob
 
     public async Task RunCycleAsync(CancellationToken ct)
     {
-        if (!Enabled || DateTimeOffset.UtcNow.ToUnixTimeSeconds() < _failUntil) return;
-        var hosts = _db.HostsForGeoIp(100);
+        var mmdb = Volatile.Read(ref _mmdb);
+        bool online = OnlineEnabled;
+        if (mmdb == null && !online) return;
+
+        var hosts = _db.HostsForGeoIp(mmdb != null ? 500 : 100);
         if (hosts.Count == 0) return;
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -74,17 +128,32 @@ internal sealed class GeoIpJob
                 _db.SetRegion(rawBytes, "LAN", now);
                 continue;
             }
+            if (mmdb != null)
+            {
+                var cc = mmdb.LookupCountry(ipObj);
+                if (!string.IsNullOrEmpty(cc))
+                {
+                    _db.SetRegion(rawBytes, cc, now);
+                    continue;
+                }
+                if (!online)
+                {
+                    _db.SetRegion(rawBytes, "--", now);
+                    continue;
+                }
+            }
             if (rawBytes.Length == 16)
             {
                 // ip-api's free batch endpoint is IPv4-only; mark sentinel so IPv6 never starves IPv4s
                 _db.SetRegion(rawBytes, "--", now);
                 continue;
             }
-            ips.Add(ipObj.ToString());
+            if (online && ips.Count < 100)
+                ips.Add(ipObj.ToString());
         }
-        if (ips.Count == 0) return;
+        if (!online || ips.Count == 0 || now < _failUntil) return;
 
-        string? body = null;
+        string? body;
         try
         {
             body = await PostDirect(ips, ct).ConfigureAwait(false);

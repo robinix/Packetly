@@ -10,7 +10,7 @@ namespace Packetly.Api;
 /// <summary>Shared service references for the API endpoints.</summary>
 internal sealed class AppServices
 {
-    public AppServices(Db db, TrafficWriter writer, ProcessTracker tracker, string collectorMode, bool elevated, string dbPath, AlertEngine alerts)
+    public AppServices(Db db, TrafficWriter writer, ProcessTracker tracker, string collectorMode, bool elevated, string dbPath, AlertEngine alerts, GeoIpJob geoIp)
     {
         Db = db;
         Writer = writer;
@@ -19,6 +19,7 @@ internal sealed class AppServices
         Elevated = elevated;
         DbPath = dbPath;
         Alerts = alerts;
+        GeoIp = geoIp;
         StartedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     }
 
@@ -29,6 +30,7 @@ internal sealed class AppServices
     public bool Elevated { get; }
     public string DbPath { get; }
     public AlertEngine Alerts { get; }
+    public GeoIpJob GeoIp { get; }
     public long StartedAt { get; }
 }
 
@@ -51,10 +53,11 @@ internal static class AppApi
         app.MapGet("/api/status", () =>
         {
             var now = Now();
+            var (dbBytes, walBytes, _) = svc.Db.StorageSizes();
             return new
             {
                 app = "packetly",
-                version = "1.8.5",
+                version = "1.9.0",
                 now,
                 startedAt = svc.StartedAt,
                 uptimeSeconds = now - svc.StartedAt,
@@ -63,7 +66,8 @@ internal static class AppApi
                 processesKnown = svc.Tracker.Count,
                 eventsSeen = svc.Writer.EventsSeen,
                 dbPath = svc.DbPath,
-                dbBytes = File.Exists(svc.DbPath) ? new FileInfo(svc.DbPath).Length : 0,
+                dbBytes,
+                walBytes,
                 rows = new
                 {
                     t1s = svc.Db.RowCount("traffic_1s"),
@@ -437,15 +441,60 @@ internal static class AppApi
             return Results.File(png, "image/png");
         });
 
-        app.MapGet("/api/settings", () => Results.Json(new
+        app.MapGet("/api/settings", () =>
         {
-            geoip = svc.Db.GetMetaLong("geoip_enabled", 0) == 1,
-        }));
+            var (dbBytes, walBytes, shmBytes) = svc.Db.StorageSizes();
+            var (mmdbLoaded, mmdbPath, mmdbType, mmdbEpoch, mmdbErr) = svc.GeoIp.MmdbInfo();
+            return Results.Json(new
+            {
+                geoip = svc.Db.GetMetaLong("geoip_enabled", 0) == 1,
+                geoipMmdbLoaded = mmdbLoaded,
+                geoipMmdbPath = mmdbPath,
+                geoipMmdbType = mmdbType,
+                geoipMmdbBuildEpoch = mmdbEpoch,
+                geoipMmdbError = mmdbErr,
+                storage = new
+                {
+                    dbBytes,
+                    walBytes,
+                    shmBytes,
+                },
+            });
+        });
 
         app.MapPost("/api/settings", (SettingsBody b) =>
         {
             svc.Db.SetMetaLong("geoip_enabled", b.Geoip ? 1 : 0);
             return Results.Json(new { ok = true });
+        });
+
+        app.MapPost("/api/settings/geoip-mmdb", () =>
+        {
+            var (loaded, path, dbType, epoch, err, resetCount) = svc.GeoIp.ReloadMmdb(resetSentinel: true);
+            if (loaded)
+                _ = Task.Run(async () => { try { await svc.GeoIp.RunCycleAsync(CancellationToken.None); } catch { } });
+            return Results.Json(new
+            {
+                loaded,
+                path,
+                databaseType = dbType,
+                buildEpoch = epoch,
+                error = err,
+                resetCount,
+            });
+        });
+
+        app.MapPost("/api/maintenance/compact", (bool? vacuum) =>
+        {
+            var (beforeDb, beforeWal, afterDb, afterWal) = svc.Db.Compact(vacuum ?? true);
+            return Results.Json(new
+            {
+                ok = true,
+                beforeDbBytes = beforeDb,
+                beforeWalBytes = beforeWal,
+                afterDbBytes = afterDb,
+                afterWalBytes = afterWal,
+            });
         });
     }
 

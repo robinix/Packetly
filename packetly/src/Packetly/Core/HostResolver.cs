@@ -32,8 +32,11 @@ internal sealed class HostResolver
         // discover hosts seen in recent traffic and claim them into the table
         var wm = _db.GetMetaLong("hosts_seen_wm", now - 600);
         var seen = _db.DistinctHosts(Math.Max(wm, now - 600));
-        foreach (var ip in seen) _db.ClaimHost(ip, now);
-        if (seen.Count > 0) _db.SetMetaLong("hosts_seen_wm", Math.Max(0, now - 2));
+        if (seen.Count > 0)
+        {
+            _db.ClaimHostsBatch(seen, now);
+            _db.SetMetaLong("hosts_seen_wm", Math.Max(0, now - 2));
+        }
 
         // evict expired cooldowns so long-running sessions stay bounded
         var nowDto = DateTimeOffset.UtcNow;

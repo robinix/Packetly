@@ -51,10 +51,12 @@ product, it is not shipped to users, and `release.yml` never touches it.
   (never on plain `main` pushes).
 - Never commit runtime data: `*.db`, `service.log`, `ui-prefs.txt`, `api-token`,
   local tools, screenshots outside `assets/`.
-- Windows-only code paths: the collector uses ETW (`NetworkTCPIP`), the UI
-  targets Windows (tray icon, scheduled-task autostart, Windows Named Mutex
-  single-instance guard `Local\PacketlyUI_SingleInstance_v1`). Cross-platform
-  rewrites are out of scope.
+- Windows-only code paths: the collector uses a private named ETW session
+  (`Packetly-ETW-Session` with `Microsoft-Windows-Kernel-Network`,
+  `Kernel-Process`, and passive `DNS-Client`), and the UI targets Windows
+  (tray icon, scheduled-task autostart, Windows Named Mutex single-instance
+  guard `Local\PacketlyUI_SingleInstance_v1`). Cross-platform rewrites are
+  out of scope.
 - Keep REST API changes backward-compatible — the collector serves `/api/*`
   on `127.0.0.1:8912` with Origin checking and a per-install bearer token
   in `%LOCALAPPDATA%\Packetly\api-token` (while `/api/status` remains readable

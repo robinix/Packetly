@@ -89,6 +89,9 @@ internal static class NativeMethods
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr handle);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string? lpDeviceName, StringBuilder lpTargetPath, int ucchMax);
+
     // Ports in the owner tables arrive in network byte order inside the low 16 bits.
     public static ushort NetPortToHost(uint portDword)
     {

@@ -15,6 +15,7 @@ internal sealed class TrafficWriter
     private readonly TrafficRing _ring;
     private readonly ProcessTracker _tracker;
     private readonly AppRegistry _registry;
+    private readonly PassiveDnsCache? _dns;
     private readonly int _selfPid = Environment.ProcessId;
     private readonly Dictionary<int, int> _ownerFixes = new();
     private readonly HashSet<int> _diagSeen = new();
@@ -23,12 +24,13 @@ internal sealed class TrafficWriter
     private const int HistorySeconds = 300;
     private long _eventsSeen;
 
-    public TrafficWriter(Db db, TrafficRing ring, ProcessTracker tracker, AppRegistry registry)
+    public TrafficWriter(Db db, TrafficRing ring, ProcessTracker tracker, AppRegistry registry, PassiveDnsCache? dns = null)
     {
         _db = db;
         _ring = ring;
         _tracker = tracker;
         _registry = registry;
+        _dns = dns;
     }
 
     public TrafficRing Ring => _ring;
@@ -123,7 +125,9 @@ internal sealed class TrafficWriter
                 {
                     // Group unresolved short-lived/kernel PIDs by remote domain/host so
                     // multiple PIDs talking to the same domain never clutter the UI.
-                    var hostname = _db.GetHostname(ipBytes);
+                    string? hostname = (_dns != null && _dns.TryGetDomain(ipBytes, out var dnsDomain, ts))
+                        ? dnsDomain
+                        : _db.GetHostname(ipBytes);
                     var groupKey = HostGrouping.GroupForHost(hostname, e.Key.Host);
                     if (_diagSeen.Add(e.Key.Pid))
                         Console.WriteLine($"[diag] pid {e.Key.Pid} (proto={e.Key.Proto}, {e.Key.Host}:{e.Key.Port}) unresolved; grouped under {groupKey}");

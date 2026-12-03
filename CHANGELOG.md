@@ -2,6 +2,33 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.9.0 — Private Multi-Provider ETW, SQLite WAL Reader Pool, Offline GeoIP MMDB & Storage Controls
+
+### User-facing changes
+- **Private ETW session (`Packetly-ETW-Session`) — no global logger interference:**
+  - Replaced the global `NT Kernel Logger` session (and `logman stop 'NT Kernel Logger'`) with a private named ETW session (`Packetly-ETW-Session`), so Packetly never disrupts other ETW monitors, profilers, or GlassWire/WFP tools.
+  - Enabled **`Microsoft-Windows-Kernel-Process`** (`ProcessStart`/`ProcessStop` events + NT `\Device\...` to Win32 drive mapping, 5s exit retention, and PID-reuse executable detection) so ultra-short-lived processes are attributed immediately without polling races.
+  - Enabled passive **`Microsoft-Windows-DNS-Client`** capture (`3008`/`3018`/`3020` events) fed into a bounded in-memory `PassiveDnsCache` and batched to SQLite every 5s, giving instant domain attribution without extra reverse-DNS lookups.
+  - Added a backward clock-jump guard (>30s) to `TrafficRing` so NTP/manual clock adjustments never stall bucket flushing.
+- **SQLite WAL concurrency & database maintenance:**
+  - Separated DB writes (`_conn` writer under lock) from reads (bounded `Mode=ReadOnly` connection pool via `WithReader`), eliminating UI/API read stalls during flushes and rollups.
+  - Cleaned up redundant rollup `ts` indexes, added composite `idx_1s_ts_app`, `idx_events_*`, and partial `hosts` indexes, switched host discovery to batched transactions (`ClaimHostsBatch`, `UpsertHostnamesBatch`), and added periodic WAL checkpoints plus hourly 90-day event pruning (keeping at least 500 recent alerts).
+  - Added database compaction (`POST /api/maintenance/compact`) and a **STORAGE** section in Settings showing live DB + WAL sizes and a **Compact DB** button.
+- **Optional offline GeoIP MMDB support:**
+  - Added a pure-C# MaxMind DB v2 reader (`MmdbReader`) with IPv4 and IPv6 country resolution. Drop any country database (e.g. DB-IP Country Lite or GeoLite2 Country) as `%LOCALAPPDATA%\Packetly\geoip.mmdb` to resolve host countries completely offline without touching `ip-api.com`.
+  - Added Offline MMDB status, **Reload**, and **Open folder** controls under **PRIVACY** in Settings (`POST /api/settings/geoip-mmdb`).
+
+### Local agent & AI Studio handoff notes
+- **API additions (backward-compatible, token-protected except `/api/status`):**
+  - `GET /api/status` now also reports `walBytes` alongside `dbBytes`.
+  - `GET /api/settings` extends `{ geoip }` with `geoipMmdbLoaded`, `geoipMmdbPath`, `geoipMmdbType`, `geoipMmdbBuildEpoch`, `geoipMmdbError`, and `storage: { dbBytes, walBytes, shmBytes }`.
+  - `POST /api/settings/geoip-mmdb` reloads `%LOCALAPPDATA%\Packetly\geoip.mmdb` and clears `--` sentinel entries when loaded.
+  - `POST /api/maintenance/compact` runs `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`, and `VACUUM` (optional `?vacuum=false`).
+- **Verify locally on Windows:**
+  1. `dotnet run --project packetly/tests/Packetly.Tests -c Release`
+  2. `cargo test --manifest-path packetly-ui/Cargo.toml`
+  3. Install `Packetly-v1.9.0-win-x64.zip`, confirm `GET /api/status` returns `"version": "1.9.0"` and `collector` begins with `"etw (private:"`, confirm `logman query -ets` shows `Packetly-ETW-Session`, test DNS/settings/compact endpoints and Settings UI.
+
 ## v1.8.5 — Security Hardening, Startup/Port Reliability, Data Accuracy & Automated Tests
 
 ### User-facing changes
