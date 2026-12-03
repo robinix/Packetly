@@ -99,7 +99,7 @@ internal static class HostGrouping
         return Path.GetFileName(path);
     }
 
-    private static bool IsLocalIp(IPAddress ip)
+    public static bool IsLocalIp(IPAddress ip)
     {
         if (IPAddress.IsLoopback(ip)) return true;
         var b = ip.GetAddressBytes();

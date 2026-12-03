@@ -2,6 +2,44 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.8.5 — Security Hardening, Startup/Port Reliability, Data Accuracy & Automated Tests
+
+### User-facing changes
+- **Bulletproof startup & Hyper-V/WSL2 port resilience:**
+  - Replaced the UI's TCP port `8913` single-instance socket with a Windows **Named Mutex** (`Local\PacketlyUI_SingleInstance_v1`) that restores and focuses the existing Packetly window instead of silently exiting when launched a second time or failing when Hyper-V claims port `8913`.
+  - Updated `scripts/install.ps1` to persistently reserve port `8912` via `netsh` during installation.
+  - Added a per-port collector Named Mutex and accurate port-conflict diagnostics (`SocketException 10013` Hyper-V exclusion vs `10048` port-in-use) so the collector never misdiagnoses a port conflict as another Packetly instance.
+- **Loopback API & GeoIP security hardening:**
+  - Protected all `/api/*` endpoints (except `/api/status`) with a per-install random bearer token stored with user-restricted ACLs in `%LOCALAPPDATA%\Packetly\api-token`, plus strict `Origin` header validation to block cross-site requests.
+  - Replaced `curl.exe` process spawning in GeoIP fallback with .NET 8's native `SocketsHttpHandler` SOCKS5 proxy support and strict `PACKETLY_GEOIP_PROXY` validation.
+  - Private/LAN IPs are now classified locally as `LAN` (and IPv6 hosts as `--`) without leaving the machine or starving public IPv4 GeoIP lookups.
+- **Data accuracy & reliability fixes:**
+  - Fixed `LanWanTotals` SQLite query (`substr(host, 1, 3) = x'C0A8'` bug) so `192.168.x.x`, `169.254.x.x`, and local IPv6 (`::1`, `fe80::/10`, `fc00::/7`, `ff00::/8`) traffic is accurately counted as **LAN** instead of **WAN**, and fixed UI `is_local_host` so `fc*`/`fd*` domains like `fcm.googleapis.com` are not misclassified as LAN.
+  - Made custom/appinfo/applist/usage tier selection **age-aware** so historical windows older than 48h/62d/400d query retained rollup tiers instead of pruned tables.
+  - Added a 5-second grace lag to rollup watermarks, `try/catch` protection in `writerLoop`, synchronized app consolidation with `AppRegistry`, tightened relay-copy dedup so distinct CDN bursts aren't dropped, fixed cross-period quota alert suppression, fixed truncated app publisher names (e.g. `Microsoft Corporation`), classified TCP ports `53`/`853` as DNS, fixed `PollCollector` Win32 EStats P/Invoke & byte offsets, and eliminated `HICON` / `ContextMenuStrip` leaks and double-open races in `TrayController`.
+- **Desktop UI bugfixes & polish:**
+  - Fixed `build.rs` `.exe` icon embedding path (`../assets/packetly.ico`), DPI scaling (`set_zoom_factor`), and AMOLED Dark theme navy color leaks.
+  - Fixed selection popup sorting (`Total`/`Upload`), pixel-based drag-select threshold (`6 px` + drag outside plot bounds), and selection-window WAN/LAN bars in the bottom summary bar.
+  - Fixed calendar single-day 2-day highlight + DST day bounds, Usage tab `Custom range` picker opening the calendar, decimal quota units (`1 GB = 1.00 GB`), non-blocking quota/mark-read actions, graph theme-switch color refresh, Traffic tooltip `% of total`, offline snapshot preservation + error indicator across all tabs, fresh `Alerts (N)` badge on all tabs, UK/Norway/Baltic flags, and unified click-outside / top-most `Esc` dismissal.
+- **Release pipeline hardening:** Gated `.github/workflows/release.yml` to `v*` tags + manual dispatch only, pinned all GitHub Actions to commit SHAs, added automated test execution, and published `SHA256SUMS.txt` + GitHub build provenance attestations.
+
+### Local agent & AI Studio handoff notes
+- **Important for AI Studio & future API consumers:**
+  - All `/api/*` endpoints other than `/api/status` now require `Authorization: Bearer <token>` from `%LOCALAPPDATA%\Packetly\api-token` and reject non-loopback `Origin` headers.
+  - Single-instance UI guard no longer binds `127.0.0.1:8913`; it uses Windows Named Mutex `Local\PacketlyUI_SingleInstance_v1`.
+  - Releases are now gated strictly on `v*` tags (plain `main` pushes no longer auto-cut releases).
+  - Legacy `packetly/src/Packetly/wwwroot/` and `packetly-ui/src/main_v1.rs.bak` were removed (`web/` remains the preview-only surface).
+- **Files changed:**
+  - `packetly/src/Packetly/Program.cs`, `Api/AppApi.cs`, `Storage/Db.cs`, `Core/Aggregator.cs`, `Core/GeoIpJob.cs`, `Core/HostResolver.cs`, `Core/HostGrouping.cs`, `Core/AlertEngine.cs`, `Core/TrafficWriter.cs`, `Core/TrayController.cs`, `Collectors/PollCollector.cs`, `Collectors/EtwNetworkCollector.cs`, `Interop/NativeMethods.cs`, `Packetly.csproj`
+  - `packetly/tests/Packetly.Tests/` *(new zero-dep test suite)*
+  - `packetly-ui/src/main.rs`, `packetly-ui/build.rs`, `packetly-ui/Cargo.toml`, `packetly-ui/Cargo.lock`
+  - `scripts/install.ps1`, `.github/workflows/release.yml`, `AGENTS.md`, `package.json`, `CHANGELOG.md`
+- **Verify locally on Windows:**
+  1. `dotnet run --project packetly/tests/Packetly.Tests -c Release`
+  2. `cargo test --manifest-path packetly-ui/Cargo.toml`
+  3. Download `Packetly-v1.8.5-win-x64.zip` + `SHA256SUMS.txt`, verify hash, run `scripts\install.ps1`.
+  4. Verify `GET /api/status` reports `"version": "1.8.5"`, unauthenticated `/api/traffic` returns `401`, authenticated `/api/traffic` returns `200`, port `8912` is reserved, port `8913` is unused, and launching a second `packetly-ui.exe` focuses the existing window.
+
 ## v1.8.4 — Crisp Sculpted GlassWire-Style Graph Curves & Reliable Real App Icons
 
 ### User-facing changes

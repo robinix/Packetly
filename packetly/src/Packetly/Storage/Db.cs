@@ -207,6 +207,7 @@ internal sealed class Db : IDisposable
 
     public int FindOrInsertApp(string path, string name, long now)
     {
+        long id;
         lock (_gate)
         {
             using (var cmd = _conn.CreateCommand())
@@ -217,7 +218,6 @@ internal sealed class Db : IDisposable
                 if (found is not null) return Convert.ToInt32(found);
             }
 
-            long id;
             using (var tx = _conn.BeginTransaction())
             using (var cmd = _conn.CreateCommand())
             {
@@ -229,9 +229,10 @@ internal sealed class Db : IDisposable
                 id = (long)(cmd.ExecuteScalar() ?? 0L);
                 tx.Commit();
             }
-            AppCreated?.Invoke(id, path);
-            return (int)id;
         }
+        // Raise outside _gate to avoid nested lock deadlocks in subscribers
+        AppCreated?.Invoke(id, path);
+        return (int)id;
     }
 
     public string? GetAppName(int id)
@@ -372,6 +373,9 @@ internal sealed class Db : IDisposable
                 SELECT id, path, name, publisher, version, file_size, file_mtime
                 FROM apps
                 WHERE path LIKE '%.exe'
+                  AND path NOT LIKE 'name:%'
+                  AND path NOT LIKE 'unknown:%'
+                  AND path NOT LIKE 'unidentified:%'
                 ORDER BY id DESC LIMIT $l
                 """;
             cmd.Parameters.AddWithValue("$l", limit);
@@ -776,12 +780,12 @@ internal sealed class Db : IDisposable
 
     public void SetRegion(byte[] ip, string region, long now)
     {
+        _ = now;
         lock (_gate)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "UPDATE hosts SET region = $r, last_seen = $t WHERE ip = $ip";
+            cmd.CommandText = "UPDATE hosts SET region = $r WHERE ip = $ip";
             cmd.Parameters.AddWithValue("$r", region);
-            cmd.Parameters.AddWithValue("$t", now);
             cmd.Parameters.AddWithValue("$ip", ip);
             cmd.ExecuteNonQuery();
         }
@@ -928,7 +932,7 @@ internal sealed class Db : IDisposable
         return list;
     }
 
-    /// <summary>Totals split LAN (private subnets) vs WAN. IPv6 hosts count as WAN.</summary>
+    /// <summary>Totals split LAN (private/link-local/loopback/multicast subnets, v4 + v6) vs WAN.</summary>
     public (long LanIn, long LanOut, long WanIn, long WanOut) LanWanTotals(string table, long from, long to)
     {
         long li = 0, lo = 0, wi = 0, wo = 0;
@@ -937,10 +941,18 @@ internal sealed class Db : IDisposable
             var src = TrafficSourceSql(table, true);
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = $"""
-                SELECT CASE WHEN substr(host, 1, 1) = x'0A'
-                          OR substr(host, 1, 3) = x'C0A8'
-                          OR (substr(host, 1, 1) = x'AC' AND substr(host, 2, 1) >= x'10' AND substr(host, 2, 1) <= x'1F')
-                          OR host = x'7F000001' THEN 1 ELSE 0 END AS is_lan,
+                SELECT CASE WHEN (length(host) = 4 AND (
+                                substr(host, 1, 1) = x'0A'
+                             OR substr(host, 1, 2) = x'C0A8'
+                             OR (substr(host, 1, 1) = x'AC' AND substr(host, 2, 1) >= x'10' AND substr(host, 2, 1) <= x'1F')
+                             OR substr(host, 1, 2) = x'A9FE'
+                             OR substr(host, 1, 1) >= x'E0'
+                             OR host = x'7F000001'))
+                             OR (length(host) = 16 AND (
+                                host = x'00000000000000000000000000000001'
+                             OR substr(host, 1, 1) IN (x'FC', x'FD', x'FF')
+                             OR (substr(host, 1, 1) = x'FE' AND substr(host, 2, 1) >= x'80' AND substr(host, 2, 1) <= x'BF')))
+                       THEN 1 ELSE 0 END AS is_lan,
                        SUM(inb), SUM(outb)
                 FROM {src} GROUP BY is_lan
                 """;
@@ -980,12 +992,20 @@ internal sealed class Db : IDisposable
         }
     }
 
-    public bool EventExistsSince(int type, long? appId, long sinceTs)
+    public bool EventExistsSince(int type, long? appId, long sinceTs, string? period = null)
     {
         lock (_gate)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM events WHERE type = $ty AND COALESCE(app_id, -1) = COALESCE($a, -1) AND ts >= $s";
+            if (string.IsNullOrEmpty(period))
+            {
+                cmd.CommandText = "SELECT COUNT(*) FROM events WHERE type = $ty AND COALESCE(app_id, -1) = COALESCE($a, -1) AND ts >= $s";
+            }
+            else
+            {
+                cmd.CommandText = "SELECT COUNT(*) FROM events WHERE type = $ty AND COALESCE(app_id, -1) = COALESCE($a, -1) AND ts >= $s AND data LIKE $p";
+                cmd.Parameters.AddWithValue("$p", $"%\"period\":\"{period}\"%");
+            }
             cmd.Parameters.AddWithValue("$ty", type);
             cmd.Parameters.AddWithValue("$a", (object?)appId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$s", sinceTs);

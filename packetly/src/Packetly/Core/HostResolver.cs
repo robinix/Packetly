@@ -33,7 +33,18 @@ internal sealed class HostResolver
         var wm = _db.GetMetaLong("hosts_seen_wm", now - 600);
         var seen = _db.DistinctHosts(Math.Max(wm, now - 600));
         foreach (var ip in seen) _db.ClaimHost(ip, now);
-        if (seen.Count > 0) _db.SetMetaLong("hosts_seen_wm", now);
+        if (seen.Count > 0) _db.SetMetaLong("hosts_seen_wm", Math.Max(0, now - 2));
+
+        // evict expired cooldowns so long-running sessions stay bounded
+        var nowDto = DateTimeOffset.UtcNow;
+        lock (_cooldowns)
+        {
+            if (_cooldowns.Count > 256)
+            {
+                var expired = _cooldowns.Where(kv => kv.Value <= nowDto).Select(kv => kv.Key).ToList();
+                foreach (var k in expired) _cooldowns.Remove(k);
+            }
+        }
 
         var pending = _db.HostsNeedingResolve(now, PerCycleLimit * 3);
         int started = 0;
@@ -46,7 +57,7 @@ internal sealed class HostResolver
             var key = ip.ToString();
             lock (_cooldowns)
             {
-                if (_cooldowns.TryGetValue(key, out var until) && DateTimeOffset.UtcNow < until) continue;
+                if (_cooldowns.TryGetValue(key, out var until) && nowDto < until) continue;
             }
             started++;
             tasks.Add(ResolveOne(ipBytes, ip, now, ct));
@@ -63,14 +74,16 @@ internal sealed class HostResolver
         await _slots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _db.ClaimHost(ipBytes, now);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             string? name = null;
             try
             {
                 var entry = await Dns.GetHostEntryAsync(ip.ToString(), timeout.Token).ConfigureAwait(false);
-                name = entry.HostName;
+                var candidate = entry.HostName?.Trim();
+                // Windows often echoes the IP literal when no PTR record exists
+                if (!string.IsNullOrWhiteSpace(candidate) && !IPAddress.TryParse(candidate, out _))
+                    name = candidate;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { /* resolution timed out */ }
             catch { /* NXDOMAIN / no PTR / socket errors — normal for most IPs */ }

@@ -1,4 +1,7 @@
 using System.Net;
+using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using Packetly.Api;
@@ -7,45 +10,71 @@ using Packetly.Core;
 using Packetly.Interop;
 using Packetly.Storage;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 
-// Packetly — phase 2: collector + storage + REST API.
-//   packetly                          smoke test (default, phase 1 behavior)
-//   packetly --serve [--port 8912]    long-running monitor with HTTP API
-//   common: --db <path>  --mode auto|etw|poll  --duration <s> (smoke only)
+// Packetly — collector + storage + REST API.
+//   packetly                          long-running monitor with HTTP API + tray
+//   packetly --smoke [--duration 60]  console smoke test
+//   common: --db <path>  --mode auto|etw|poll  --port <1-65535>
 
 int duration = 60;
 string dbPath = "packetly.db";
+bool explicitDb = false;
 string mode = "auto";
 int port = 8912;
 bool smoke = args.Contains("--smoke");
-for (int i = 0; i < args.Length - 1; i++)
+for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
     {
-        case "--db": dbPath = args[i + 1]; break;
-        case "--duration": duration = int.Parse(args[i + 1]); break;
-        case "--mode": mode = args[i + 1]; break;
-        case "--port": port = int.Parse(args[i + 1]); break;
+        case "--db":
+            if (i + 1 >= args.Length) { Console.Error.WriteLine("--db requires a path"); return 2; }
+            dbPath = args[++i];
+            explicitDb = true;
+            break;
+        case "--duration":
+            if (i + 1 >= args.Length || !int.TryParse(args[++i], out duration) || duration < 1)
+            {
+                Console.Error.WriteLine("--duration must be a positive integer");
+                return 2;
+            }
+            break;
+        case "--mode":
+            if (i + 1 >= args.Length) { Console.Error.WriteLine("--mode requires auto|etw|poll"); return 2; }
+            mode = args[++i];
+            if (mode is not ("auto" or "etw" or "poll"))
+            {
+                Console.Error.WriteLine("--mode must be auto, etw, or poll");
+                return 2;
+            }
+            break;
+        case "--port":
+            if (i + 1 >= args.Length || !int.TryParse(args[++i], out port) || port is < 1 or > 65535)
+            {
+                Console.Error.WriteLine("--port must be an integer between 1 and 65535");
+                return 2;
+            }
+            break;
     }
 }
 bool elevated = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 
-if (args.Contains("--install-autostart")) return InstallAutostart(ResolveDbPath(dbPath));
+if (args.Contains("--install-autostart")) return InstallAutostart(ResolveDbPath(dbPath, explicitDb));
 if (args.Contains("--uninstall-autostart")) return UninstallAutostart();
 
-dbPath = ResolveDbPath(dbPath);
+dbPath = ResolveDbPath(dbPath, explicitDb);
 if (smoke) return RunSmoke(dbPath, duration, mode, elevated);
-await RunServeAsync(dbPath, mode, port, elevated);
-return 0;
+return await RunServeAsync(dbPath, mode, port, elevated);
 
 // ---- desktop integration ----
 
 /// <summary>Explicit --db paths win; the default lives in LOCALAPPDATA and is
 /// seeded once from the legacy dev location next to the project.</summary>
-static string ResolveDbPath(string dbPath)
+static string ResolveDbPath(string dbPath, bool explicitDb)
 {
-    if (dbPath != "packetly.db") return Path.GetFullPath(dbPath);
+    if (explicitDb) return Path.GetFullPath(dbPath);
     var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packetly");
     Directory.CreateDirectory(dir);
     var target = Path.Combine(dir, "packetly.db");
@@ -112,9 +141,17 @@ static string WriteAppIcon()
     {
         AppMark.Draw(g, 64);
     }
-    using var icon = System.Drawing.Icon.FromHandle(bmp.GetHicon());
-    using var fs = File.Create(path);
-    icon.Save(fs);
+    IntPtr hIcon = bmp.GetHicon();
+    try
+    {
+        using var icon = System.Drawing.Icon.FromHandle(hIcon);
+        using var fs = File.Create(path);
+        icon.Save(fs);
+    }
+    finally
+    {
+        NativeMethods.DestroyIcon(hIcon);
+    }
     return path;
 }
 
@@ -165,7 +202,9 @@ static void CreateDashboardShortcuts()
     // The collector itself is the scheduled task's job; if the collector is
     // not running, launching packetly --serve would show a console window,
     // and schtasks /run fails non-elevated for a RunLevel-Highest task.
+    static string PsEscape(string s) => s.Replace("'", "''");
     var ui = NativeUiPath();
+    var uiDir = Path.GetDirectoryName(ui) ?? "";
     var script = "$ws = New-Object -ComObject WScript.Shell\n" +
         "$targets = @(\n" +
         "  (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Packetly Dashboard.lnk'),\n" +
@@ -173,27 +212,16 @@ static void CreateDashboardShortcuts()
         ")\n" +
         "foreach ($t in $targets) {\n" +
         "  $lnk = $ws.CreateShortcut($t)\n" +
-        "  $lnk.TargetPath = '" + ui + "'\n" +
-        "  $lnk.WorkingDirectory = '" + Path.GetDirectoryName(ui) + "'\n" +
-        "  $lnk.IconLocation = '" + iconPath + ",0'\n" +
+        "  $lnk.TargetPath = '" + PsEscape(ui) + "'\n" +
+        "  $lnk.WorkingDirectory = '" + PsEscape(uiDir) + "'\n" +
+        "  $lnk.IconLocation = '" + PsEscape(iconPath) + ",0'\n" +
         "  $lnk.Description = 'Packetly network monitor'\n" +
         "  $lnk.Save()\n" +
         "}\n" +
         "Write-Output 'shortcuts created'\n";
     try
     {
-        var bytes = Encoding.Unicode.GetBytes(script);
-        var psi = new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "powershell",
-            Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(bytes),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        using var p = System.Diagnostics.Process.Start(psi)!;
-        p.WaitForExit();
+        RunPowerShell(script);
     }
     catch { }
 }
@@ -213,10 +241,11 @@ static int RunPowerShell(string script)
         CreateNoWindow = true,
     };
     using var p = System.Diagnostics.Process.Start(psi)!;
+    var stderrTask = Task.Run(() => p.StandardError.ReadToEnd());
     var stdout = p.StandardOutput.ReadToEnd();
-    var stderr = p.StandardError.ReadToEnd();
+    var stderr = stderrTask.GetAwaiter().GetResult();
     p.WaitForExit();
-    Console.WriteLine(stdout.Trim());
+    if (!string.IsNullOrWhiteSpace(stdout)) Console.WriteLine(stdout.Trim());
     if (!string.IsNullOrWhiteSpace(stderr)) Console.Error.WriteLine(stderr.Trim());
     return p.ExitCode;
 }
@@ -227,9 +256,11 @@ static int InstallAutostart(string dbPath)
         ?? throw new InvalidOperationException("cannot resolve executable path");
     var dbAbs = Path.GetFullPath(dbPath);
     Console.WriteLine($"Registering scheduled task 'Packetly' (at logon, highest privileges): {exe} --serve --db {dbAbs}");
+    var exeEsc = exe.Replace("'", "''");
+    var dbEsc = dbAbs.Replace("'", "''").Replace("\"", "`\"");
     var script = $"""
         $ErrorActionPreference = 'Stop'
-        $action = New-ScheduledTaskAction -Execute '{exe}' -Argument '--serve --db "{dbAbs}"'
+        $action = New-ScheduledTaskAction -Execute '{exeEsc}' -Argument '--serve --db "{dbEsc}"'
         $trigger = New-ScheduledTaskTrigger -AtLogOn
         $trigger.Delay = 'PT30S'
         $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest
@@ -355,10 +386,10 @@ int RunSmoke(string dbPath, int duration, string mode, bool elevated)
     {
         while (!ct.IsCancellationRequested)
         {
-            writer.FlushOnce();
+            try { writer.FlushOnce(); } catch (Exception ex) { Console.Error.WriteLine($"[writer] {ex.Message}"); }
             try { Task.Delay(1000, ct).Wait(ct); } catch (OperationCanceledException) { break; }
         }
-        writer.FlushOnce();
+        try { writer.FlushOnce(); } catch { }
     });
 
     var printTask = Task.Run(async () =>
@@ -398,6 +429,7 @@ int RunSmoke(string dbPath, int duration, string mode, bool elevated)
     Console.WriteLine("\ntop apps this run (from SQLite):");
     foreach (var (name, inB, outB) in db.TopApps("traffic_1s", 0, now + 1, 15))
         Console.WriteLine($"  {name,-50} {Fmt(inB + outB),10}  ({Fmt(inB)} in / {Fmt(outB)} out)");
+    db.Dispose();
     return 0;
 
     static string Fmt(long b) => b switch
@@ -411,33 +443,104 @@ int RunSmoke(string dbPath, int duration, string mode, bool elevated)
 
 // ---- serve mode (phase 2) ----
 
+static bool IsPacketlyListening(int port)
+{
+    try
+    {
+        using var probe = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        var status = probe.GetStringAsync($"http://127.0.0.1:{port}/api/status").GetAwaiter().GetResult();
+        return status.Contains("\"app\":\"packetly\"", StringComparison.Ordinal)
+            || status.Contains("\"app\": \"packetly\"", StringComparison.Ordinal);
+    }
+    catch
+    {
+        return false;
+    }
+}
+
+static string LoadOrCreateApiToken()
+{
+    var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packetly");
+    Directory.CreateDirectory(dir);
+    var path = Path.Combine(dir, "api-token");
+    try
+    {
+        if (File.Exists(path))
+        {
+            var existing = File.ReadAllText(path, Encoding.UTF8).Trim();
+            if (existing.Length >= 32) return existing;
+        }
+    }
+    catch { }
+
+    var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+    File.WriteAllText(path, token, Encoding.ASCII);
+    try
+    {
+        var fi = new FileInfo(path);
+        var sec = fi.GetAccessControl();
+        sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        var sid = WindowsIdentity.GetCurrent().User;
+        if (sid != null)
+            sec.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+        sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+        sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+        fi.SetAccessControl(sec);
+    }
+    catch { }
+    return token;
+}
+
+static SocketException? FindSocketException(Exception ex)
+{
+    for (var cur = ex; cur != null; cur = cur.InnerException)
+        if (cur is SocketException se) return se;
+    return null;
+}
+
 async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevated)
 {
     Log($"Packetly serve starting | db={Path.GetFullPath(dbPath)} | elevated={elevated}");
 
-    // Another instance already serving? Open its dashboard and exit BEFORE
-    // touching ETW — starting a second pipeline would fight the first one
-    // over the single NT Kernel Logger session.
-    try
+    // Acquire a per-port collector mutex BEFORE touching ETW so two launches
+    // never fight over NT Kernel Logger or misdiagnose unrelated port conflicts.
+    using var instanceMutex = new Mutex(true, $@"Local\PacketlyCollector_{port}", out bool createdNew);
+    if (!createdNew)
     {
-        using var probe = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-        var status = probe.GetStringAsync($"http://127.0.0.1:{port}/api/status").Result;
-        if (status.Contains("\"app\""))
+        if (IsPacketlyListening(port))
         {
             Log("another Packetly instance is already serving — opening its dashboard");
             OpenDashboard(port);
-            return 0;
         }
+        else
+        {
+            Log($"collector mutex for port {port} is already held, but API did not respond");
+        }
+        return 0;
     }
-    catch { /* nothing serving - continue with a fresh pipeline */ }
+
+    if (IsPacketlyListening(port))
+    {
+        Log("another Packetly instance is already serving — opening its dashboard");
+        OpenDashboard(port);
+        return 0;
+    }
+
+    var apiToken = LoadOrCreateApiToken();
+    var tokenBytes = Encoding.UTF8.GetBytes(apiToken);
 
     var (db, _, tracker, registry, writer, etw, poll, usedMode) = StartPipeline(dbPath, mode);
     Log($"collector: {usedMode}");
+    var writeSync = new object();
+    var collectorLock = new object();
     var aggregator = new Aggregator(db);
     var resolver = new HostResolver(db, () =>
     {
-        var removed = db.ConsolidateUnidentifiedApps();
-        if (removed.Count > 0) registry.InvalidatePaths(removed);
+        lock (writeSync)
+        {
+            var removed = db.ConsolidateUnidentifiedApps();
+            if (removed.Count > 0) registry.InvalidatePaths(removed);
+        }
     });
     var alerts = new AlertEngine(db);
     var geoip = new GeoIpJob(db);
@@ -454,14 +557,43 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
     var builder = WebApplication.CreateBuilder(new WebApplicationOptions
     {
         Args = args,
-        ContentRootPath = AppContext.BaseDirectory, // serve wwwroot from the output dir regardless of CWD
-        WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot"),
+        ContentRootPath = AppContext.BaseDirectory,
     });
     builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
     var app = builder.Build();
-    app.UseDefaultFiles();
-    app.UseStaticFiles();
-    AppApi.MapApi(app, new AppServices(db, writer, tracker, usedMode, elevated, Path.GetFullPath(dbPath), alerts));
+    var services = new AppServices(db, writer, tracker, usedMode, elevated, Path.GetFullPath(dbPath), alerts);
+
+    // Loopback CSRF + bearer token guard on /api/* (allow unauthenticated /api/status)
+    app.Use(async (ctx, next) =>
+    {
+        if (ctx.Request.Headers.TryGetValue("Origin", out var originVals))
+        {
+            var origin = originVals.ToString();
+            if (!string.Equals(origin, $"http://127.0.0.1:{port}", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(origin, $"http://localhost:{port}", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+        }
+        if (ctx.Request.Path.StartsWithSegments("/api")
+            && !ctx.Request.Path.Equals("/api/status", StringComparison.OrdinalIgnoreCase))
+        {
+            var auth = ctx.Request.Headers.Authorization.ToString();
+            var provided = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                ? auth["Bearer ".Length..].Trim()
+                : "";
+            var providedBytes = Encoding.UTF8.GetBytes(provided);
+            if (providedBytes.Length != tokenBytes.Length
+                || !CryptographicOperations.FixedTimeEquals(providedBytes, tokenBytes))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+        }
+        await next();
+    });
+    AppApi.MapApi(app, services);
 
     using var cts = new CancellationTokenSource();
     var ct = cts.Token;
@@ -477,14 +609,27 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
         }
     });
 
+    long lastWriterErrorLog = 0;
     var writerLoop = Task.Run(async () =>
     {
         while (!ct.IsCancellationRequested)
         {
-            writer.FlushOnce();
+            try
+            {
+                lock (writeSync) writer.FlushOnce();
+            }
+            catch (Exception ex)
+            {
+                long nowErr = Environment.TickCount64;
+                if (nowErr - lastWriterErrorLog > 10_000)
+                {
+                    lastWriterErrorLog = nowErr;
+                    Log($"[writer] {ex.Message}");
+                }
+            }
             try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { break; }
         }
-        writer.FlushOnce();
+        try { lock (writeSync) writer.FlushOnce(); } catch { }
     });
 
     var aggregatorLoop = Task.Run(async () =>
@@ -514,7 +659,7 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
         }
     });
 
-    // watchdog: restart collection after sleep/resume, ETW stream death, or crash
+    // watchdog: restart collection after sleep/resume or ETW stream death
     bool paused = false;
     var watchdog = Task.Run(async () =>
     {
@@ -523,34 +668,52 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
             try
             {
                 await Task.Delay(15000, ct);
-                if (paused) continue;
-                bool etwAlive = etw != null && etw.Running;
-                bool pollAlive = poll != null && poll.Running;
-                if (!etwAlive && !pollAlive)
+                lock (collectorLock)
                 {
-                    Log("collector not running — restarting (watchdog)");
-                    if (mode is "auto" or "etw")
+                    if (paused) continue;
+                    bool etwAlive = etw != null && etw.Running;
+                    bool pollAlive = poll != null && poll.Running;
+                    if (!etwAlive && !pollAlive)
                     {
-                        etw = new EtwNetworkCollector();
-                        if (etw.Start(writer.OnEvent))
+                        Log("collector not running — restarting (watchdog)");
+                        etw?.Dispose();
+                        etw = null;
+                        poll?.Dispose();
+                        poll = null;
+
+                        if (mode is "auto" or "etw")
                         {
-                            Log("collector restarted (etw)");
+                            etw = new EtwNetworkCollector();
+                            if (etw.Start(writer.OnEvent))
+                            {
+                                services.CollectorMode = "etw (kernel-network, real-time)";
+                                Log("collector restarted (etw)");
+                            }
+                            else
+                            {
+                                Log($"ETW restart failed: {etw.Error}");
+                                etw.Dispose();
+                                etw = null;
+                                if (mode == "etw")
+                                {
+                                    services.CollectorMode = "etw unavailable (retrying)";
+                                }
+                                else
+                                {
+                                    poll = new PollCollector();
+                                    poll.Start(writer.OnEvent);
+                                    services.CollectorMode = "poll (no-admin fallback, TCP only)";
+                                    Log("collector restarted (poll)");
+                                }
+                            }
                         }
                         else
                         {
-                            Log($"ETW restart failed: {etw.Error} — falling back to poll");
-                            etw.Dispose();
-                            etw = null;
                             poll = new PollCollector();
                             poll.Start(writer.OnEvent);
+                            services.CollectorMode = "poll (forced)";
                             Log("collector restarted (poll)");
                         }
-                    }
-                    else
-                    {
-                        poll = new PollCollector();
-                        poll.Start(writer.OnEvent);
-                        Log("collector restarted (poll)");
                     }
                 }
             }
@@ -605,29 +768,45 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
 
     string TogglePause()
     {
-        if (!paused)
+        lock (collectorLock)
         {
-            StopPipeline(etw, poll);
-            paused = true;
-            return "Resume collection";
-        }
-        if (mode is "auto" or "etw")
-        {
-            etw = new EtwNetworkCollector();
-            if (etw.Start(writer.OnEvent))
+            if (!paused)
             {
+                StopPipeline(etw, poll);
+                etw?.Dispose();
+                etw = null;
                 poll?.Dispose();
                 poll = null;
-                paused = false;
-                return "Pause collection";
+                paused = true;
+                services.CollectorMode = "paused";
+                return "Resume collection";
             }
-            etw.Dispose();
-            etw = null;
+            if (mode is "auto" or "etw")
+            {
+                etw = new EtwNetworkCollector();
+                if (etw.Start(writer.OnEvent))
+                {
+                    poll?.Dispose();
+                    poll = null;
+                    paused = false;
+                    services.CollectorMode = "etw (kernel-network, real-time)";
+                    return "Pause collection";
+                }
+                etw.Dispose();
+                etw = null;
+                if (mode == "etw")
+                {
+                    paused = false;
+                    services.CollectorMode = "etw unavailable";
+                    return "Pause collection";
+                }
+            }
+            poll = new PollCollector();
+            poll.Start(writer.OnEvent);
+            paused = false;
+            services.CollectorMode = mode == "poll" ? "poll (forced)" : "poll (no-admin fallback, TCP only)";
+            return "Pause collection";
         }
-        poll = new PollCollector();
-        poll.Start(writer.OnEvent);
-        paused = false;
-        return "Pause collection";
     }
 
     using var tray = new TrayController(
@@ -647,38 +826,60 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
     {
         _ = Task.Run(async () =>
         {
-        try
-        {
-            await Task.Delay(2500, ct);
-            Log("opening dashboard window");
-            OpenDashboard(port);
-        }
-        catch (OperationCanceledException) { }
-    });
+            try
+            {
+                await Task.Delay(2500, ct);
+                Log("opening dashboard window");
+                OpenDashboard(port);
+            }
+            catch (OperationCanceledException) { }
+        });
     }
 
+    int exitCode = 0;
     try
     {
         await app.RunAsync();
     }
     catch (OperationCanceledException) { }
-    catch (IOException ex) when (ex.Message.Contains("already in use") || ex.Message.Contains("address already"))
+    catch (Exception ex) when (ex is AddressInUseException || FindSocketException(ex) is not null)
     {
-        Log("another Packetly instance is already serving — opening its dashboard");
-        StopPipeline(etw, poll);
-        OpenDashboard(port);
-        return 0;
+        var se = FindSocketException(ex);
+        if (IsPacketlyListening(port))
+        {
+            Log("another Packetly instance is already serving — opening its dashboard");
+            OpenDashboard(port);
+        }
+        else if (se?.SocketErrorCode == SocketError.AccessDenied) // 10013 (often Hyper-V/WSL2 port exclusion)
+        {
+            Log($"ERROR: Port 127.0.0.1:{port} is blocked by Windows (SocketException 10013 — likely a Hyper-V/WSL2 dynamic port exclusion). Re-run scripts\\install.ps1 as Administrator or reserve port {port} with netsh.");
+            exitCode = 1;
+        }
+        else
+        {
+            Log($"ERROR: Cannot bind 127.0.0.1:{port} ({se?.SocketErrorCode.ToString() ?? ex.GetType().Name}: {ex.Message}). Another application may be using port {port}.");
+            exitCode = 1;
+        }
     }
 
     Log("stopping...");
-    StopPipeline(etw, poll);
+    cts.Cancel();
+    lock (collectorLock)
+    {
+        StopPipeline(etw, poll);
+        etw?.Dispose();
+        etw = null;
+        poll?.Dispose();
+        poll = null;
+    }
     await Task.WhenAll(Task.WhenAny(trackerLoop, Task.Delay(3000)), Task.WhenAny(writerLoop, Task.Delay(3000)),
                        Task.WhenAny(aggregatorLoop, Task.Delay(3000)), Task.WhenAny(resolverLoop, Task.Delay(3000)),
                        Task.WhenAny(alertsLoop, Task.Delay(3000)), Task.WhenAny(geoipLoop, Task.Delay(3000)),
                        Task.WhenAny(watchdog, Task.Delay(3000)));
     try { aggregator.RunCycle(DateTimeOffset.UtcNow.ToUnixTimeSeconds()); } catch { }
+    db.Dispose();
     Log("stopped.");
-    return 0;
+    return exitCode;
 }
 
 // ---- logging ----

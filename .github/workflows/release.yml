@@ -1,49 +1,45 @@
 name: Release
 
-# Builds Windows binaries and attaches an install-ready zip to the GitHub
-# Release whenever a v* tag is pushed OR when AppApi.cs bumps to a new
-# untagged version on main (e.g. pushed from Google AI Studio).
+# Builds Windows binaries, runs tests, generates SHA-256 checksums + build
+# provenance attestations, and publishes an install-ready zip ONLY when a v*
+# tag is pushed (or manually dispatched).
 
 on:
   push:
     tags: ["v*"]
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve release version
         id: ver
         shell: pwsh
         run: |
+          $api = Get-Content -Raw "packetly/src/Packetly/Api/AppApi.cs"
+          if ($api -notmatch 'version\s*=\s*"([^"]+)"') {
+            Write-Error "Could not parse version from AppApi.cs"
+            exit 1
+          }
+          $appTag = "v$($Matches[1])"
           if ("${{ github.ref_type }}" -eq "tag") {
             $tag = "${{ github.ref_name }}"
-            $shouldRelease = "true"
-          } else {
-            $api = Get-Content -Raw "packetly/src/Packetly/Api/AppApi.cs"
-            if ($api -notmatch 'version\s*=\s*"([^"]+)"') {
-              Write-Error "Could not parse version from AppApi.cs"
+            if ($tag -ne $appTag) {
+              Write-Error "Tag $tag does not match AppApi.cs version $appTag"
               exit 1
             }
-            $tag = "v$($Matches[1])"
-            $existing = git ls-remote --tags origin "refs/tags/$tag"
-            if ($existing) {
-              Write-Host "Tag $tag already exists on origin — skipping release."
-              $shouldRelease = "false"
-            } else {
-              Write-Host "New untagged version detected: $tag — will build and publish release."
-              $shouldRelease = "true"
-            }
+          } else {
+            $tag = $appTag
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "should_release=$shouldRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
           # Extract matching section from CHANGELOG.md if present
           $notes = "Packetly $tag"
@@ -57,24 +53,24 @@ jobs:
           }
           Set-Content -Path "release-notes.md" -Value $notes -Encoding utf8
 
-      - uses: actions/setup-dotnet@v4
-        if: steps.ver.outputs.should_release == 'true'
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: 8.0.x
 
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.ver.outputs.should_release == 'true'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Run tests
+        run: |
+          dotnet run --project packetly/tests/Packetly.Tests -c Release
+          cargo test --manifest-path packetly-ui/Cargo.toml
 
       - name: Build collector
-        if: steps.ver.outputs.should_release == 'true'
         run: dotnet publish packetly/src/Packetly -c Release -r win-x64 --self-contained false
 
       - name: Build UI
-        if: steps.ver.outputs.should_release == 'true'
         run: cargo build --release --manifest-path packetly-ui/Cargo.toml
 
       - name: Package
-        if: steps.ver.outputs.should_release == 'true'
         shell: pwsh
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
@@ -86,16 +82,25 @@ jobs:
           Copy-Item assets/packetly.ico $stage/
           Copy-Item scripts/install.ps1 $stage/scripts/
           Copy-Item INSTALL.txt $stage/
-          Compress-Archive -Path $stage -DestinationPath "Packetly-$tag-win-x64.zip" -Force
-          Get-Item "Packetly-$tag-win-x64.zip" | Select-Object Name, Length
+          $zip = "Packetly-$tag-win-x64.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "SHA256SUMS.txt" -Value "$hash  $zip" -Encoding ascii
+          Get-Item $zip, "SHA256SUMS.txt" | Select-Object Name, Length
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: Packetly-*-win-x64.zip
 
       - name: Publish release
-        if: steps.ver.outputs.should_release == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: Packetly ${{ steps.ver.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          files: Packetly-*-win-x64.zip
+          files: |
+            Packetly-*-win-x64.zip
+            SHA256SUMS.txt
           body_path: release-notes.md
           generate_release_notes: true

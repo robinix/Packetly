@@ -4,19 +4,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // rc.exe compiles the .rc from OUT_DIR, so the icon must be an ABSOLUTE path
         let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-        let icon = std::path::Path::new(&manifest)
-            .join("..")
+        let rel_icon = std::path::Path::new(&manifest)
             .join("..")
             .join("assets")
-            .join("packetly.ico")
-            .canonicalize()
-            .unwrap_or_else(|_| {
-                std::path::Path::new(&manifest)
-                    .join("..")
-                    .join("..")
-                    .join("assets")
-                    .join("packetly.ico")
-            });
+            .join("packetly.ico");
+        println!("cargo:rerun-if-changed={}", rel_icon.display());
+        let icon = rel_icon.canonicalize().unwrap_or(rel_icon);
         if icon.exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(icon.to_str().unwrap());

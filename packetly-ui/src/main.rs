@@ -9,7 +9,7 @@
 use eframe::egui;
 use egui_plot::Plot;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const API: &str = "http://127.0.0.1:8912";
@@ -555,8 +555,18 @@ impl SortKey {
         [SortKey::Total, SortKey::Down, SortKey::Up, SortKey::Name]
     }
 
-    fn detail_keys() -> [SortKey; 4] {
-        [SortKey::Name, SortKey::Hosts, SortKey::Down, SortKey::Up]
+    fn sel_keys() -> [SortKey; 5] {
+        [
+            SortKey::Total,
+            SortKey::Down,
+            SortKey::Up,
+            SortKey::Hosts,
+            SortKey::Name,
+        ]
+    }
+
+    fn host_keys() -> [SortKey; 4] {
+        [SortKey::Total, SortKey::Down, SortKey::Up, SortKey::Name]
     }
 }
 
@@ -697,6 +707,7 @@ struct UiFlags {
     startup_loading: bool,
     geoip_state: Option<bool>,
     geoip_loading: bool,
+    quota_err: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -706,6 +717,7 @@ struct SelData {
     t1: f64,
     total_in: f64,
     total_out: f64,
+    lanwan: LanWan,
     hosts: Vec<HostRow>,
 }
 
@@ -745,9 +757,10 @@ struct Rendered {
 
 struct ChartCache {
     version: u64,
+    theme: ThemeKind,
     pivot: Option<Arc<Pivot>>,
     rendered: Option<Rendered>,
-    mini: Option<(u64, Arc<Vec<Vec<[f64; 2]>>>)>,
+    mini: Option<(u64, ThemeKind, Arc<Vec<Vec<[f64; 2]>>>)>,
 }
 
 #[derive(Clone, Default)]
@@ -913,10 +926,40 @@ fn ymd_secs(y: i32, m: u32, d: u32, hh: u32, mi: u32, ss: u32) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
+/// Returns inclusive local unix-second bounds [00:00:00, 23:59:59] for `(y, m, d)`,
+/// handling 23h/25h DST transition days accurately.
+fn local_day_bounds(y: i32, m: u32, d: u32) -> (i64, i64) {
+    use chrono::TimeZone;
+    let date = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap_or_default();
+    let start_naive = date.and_hms_opt(0, 0, 0).unwrap_or_default();
+    let start = match chrono::Local.from_local_datetime(&start_naive) {
+        chrono::LocalResult::Single(dt) => dt.timestamp(),
+        chrono::LocalResult::Ambiguous(dt, _) => dt.timestamp(),
+        chrono::LocalResult::None => ymd_secs(y, m, d, 0, 0, 0).unwrap_or(0),
+    };
+    let next_date = date.succ_opt().unwrap_or(date);
+    let next_naive = next_date.and_hms_opt(0, 0, 0).unwrap_or_default();
+    let next_start = match chrono::Local.from_local_datetime(&next_naive) {
+        chrono::LocalResult::Single(dt) => dt.timestamp(),
+        chrono::LocalResult::Ambiguous(dt, _) => dt.timestamp(),
+        chrono::LocalResult::None => start + 86400,
+    };
+    (start, (next_start - 1).max(start))
+}
+
+fn local_date_of(secs: i64) -> chrono::NaiveDate {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .unwrap_or_else(|| chrono::Local.timestamp_opt(0, 0).single().unwrap_or_default())
+        .date_naive()
+}
+
 /// unix seconds of local midnight on the given day
 fn local_midnight(secs: f64) -> f64 {
     let (y, m, d, _, _, _) = civil(secs as i64);
-    ymd_secs(y as i32, m, d, 0, 0, 0).unwrap_or(secs as i64) as f64
+    local_day_bounds(y as i32, m, d).0 as f64
 }
 
 /// x ticks anchored to the LOCAL wall clock so sub-day steps land on
@@ -1022,9 +1065,12 @@ fn calendar_body(ui: &mut egui::Ui, app: &mut PacketlyApp) {
 
     // range to highlight: mid-selection shows the anchor, otherwise the
     // currently applied custom range
-    let range = match (app.cal_anchor, &app.sel) {
-        (Some(a), _) => Some((a, a)),
-        (None, RangeSel::Custom(f, t2)) => Some((*f, *t2)),
+    let range_dates = match (app.cal_anchor, &app.sel) {
+        (Some(a), _) => {
+            let d = local_date_of(a);
+            Some((d, d))
+        }
+        (None, RangeSel::Custom(f, t2)) => Some((local_date_of(*f), local_date_of(*t2))),
         _ => None,
     };
 
@@ -1033,6 +1079,7 @@ fn calendar_body(ui: &mut egui::Ui, app: &mut PacketlyApp) {
         .map(|d| d.weekday().num_days_from_sunday())
         .unwrap_or(0);
     let dim = days_in_month(vy, vm);
+    let light_theme = t.text.r() <= 128;
 
     egui::Grid::new("cal-grid")
         .spacing([2.0, 2.0])
@@ -1050,13 +1097,10 @@ fn calendar_body(ui: &mut egui::Ui, app: &mut PacketlyApp) {
             }
             let mut cell = first_wd;
             for d in 1..=dim {
-                let day0 = ymd_secs(vy, vm, d, 0, 0, 0).unwrap_or(0);
-                let day1 = day0 + 86399;
-                let (endpoint, in_range) = match range {
-                    Some((f, t2)) => {
-                        let e0 = t2 - 86399;
-                        (day0 == f || day0 == e0, day0 > f && day0 < e0)
-                    }
+                let (day0, day1) = local_day_bounds(vy, vm, d);
+                let cur_date = chrono::NaiveDate::from_ymd_opt(vy, vm, d).unwrap_or_default();
+                let (endpoint, in_range) = match range_dates {
+                    Some((sd, ed)) => (cur_date == sd || cur_date == ed, cur_date > sd && cur_date < ed),
                     None => (false, false),
                 };
                 let is_today = (vy, vm, d) == today;
@@ -1068,7 +1112,11 @@ fn calendar_body(ui: &mut egui::Ui, app: &mut PacketlyApp) {
                     None
                 };
                 let txt = if endpoint {
-                    egui::Color32::from_rgb(15, 21, 36)
+                    if light_theme {
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(15, 21, 36)
+                    }
                 } else if is_today {
                     t.in_c
                 } else {
@@ -1309,12 +1357,93 @@ fn traffic_ver(tr: &TrafficData) -> u64 {
         .wrapping_add(last_sum)
 }
 
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()
+    })
+}
+
+fn api_token_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    std::path::Path::new(&base)
+        .join("Packetly")
+        .join("api-token")
+}
+
+fn load_api_token(force_reload: bool) -> Option<String> {
+    static CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap();
+    if force_reload || guard.is_none() {
+        let tok = std::fs::read_to_string(api_token_path())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *guard = tok;
+    }
+    guard.clone()
+}
+
+fn with_auth(req: ureq::Request, tok: Option<&str>) -> ureq::Request {
+    if let Some(t) = tok {
+        req.set("Authorization", &format!("Bearer {}", t))
+    } else {
+        req
+    }
+}
+
+fn api_call<F>(make: F) -> Result<ureq::Response, String>
+where
+    F: Fn(&ureq::Agent, Option<&str>) -> Result<ureq::Response, ureq::Error>,
+{
+    let agent = http_agent();
+    let tok = load_api_token(false);
+    match make(agent, tok.as_deref()) {
+        Ok(resp) => Ok(resp),
+        Err(ureq::Error::Status(401, _)) => {
+            let tok2 = load_api_token(true);
+            if tok2 != tok {
+                make(agent, tok2.as_deref()).map_err(|e| e.to_string())
+            } else {
+                Err("401 Unauthorized (collector token mismatch)".to_string())
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn api_get(url: &str, timeout: Duration) -> Result<ureq::Response, String> {
+    api_call(|agent, tok| with_auth(agent.get(url).timeout(timeout), tok).call())
+}
+
+fn api_post_json(url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let resp = api_call(|agent, tok| {
+        with_auth(agent.post(url).timeout(Duration::from_secs(5)), tok).send_json(body.clone())
+    })?;
+    resp.into_json::<serde_json::Value>()
+        .map_err(|e| e.to_string())
+}
+
+fn api_post_empty(url: &str) -> Result<(), String> {
+    api_call(|agent, tok| with_auth(agent.post(url).timeout(Duration::from_secs(5)), tok).call())
+        .map(|_| ())
+}
+
+fn api_delete(url: &str) -> Result<(), String> {
+    api_call(|agent, tok| {
+        with_auth(agent.delete(url).timeout(Duration::from_secs(5)), tok).call()
+    })
+    .map(|_| ())
+}
+
 fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
-    let resp = ureq::get(url)
-        .timeout(Duration::from_secs(5))
-        .call()
-        .map_err(|e| e.to_string())?;
-    resp.into_json::<serde_json::Value>().map_err(|e| e.to_string())
+    let resp = api_get(url, Duration::from_secs(5))?;
+    resp.into_json::<serde_json::Value>()
+        .map_err(|e| e.to_string())
 }
 
 fn parse_group(d: &serde_json::Value) -> GroupData {
@@ -1487,10 +1616,7 @@ fn fetch_geoip_state() -> Option<bool> {
 
 fn set_geoip_state(enable: bool) -> Option<bool> {
     let body = serde_json::json!({ "geoip": enable });
-    ureq::post(&format!("{}/api/settings", API))
-        .timeout(Duration::from_secs(4))
-        .send_json(body)
-        .ok()?;
+    api_post_json(&format!("{}/api/settings", API), &body).ok()?;
     fetch_geoip_state()
 }
 
@@ -1501,7 +1627,8 @@ fn fetch_snapshot(
     prev: Option<&Snapshot>,
     tick: u64,
 ) -> Snapshot {
-    let mut snap = Snapshot::default();
+    let mut snap = prev.cloned().unwrap_or_default();
+    snap.error = None;
     let q = sel.query();
     let full_meta = !matches!(tab, Tab::Graph) || tick == 0 || tick % 5 == 0 || prev.is_none();
 
@@ -1509,6 +1636,7 @@ fn fetch_snapshot(
         Ok(t) => snap.traffic = Some(t),
         Err(e) => {
             snap.error = Some(e);
+            snap.status_ok = false;
             return snap;
         }
     }
@@ -1597,7 +1725,12 @@ fn fetch_snapshot(
             }
         }
         Tab::Traffic => {
-            if let Some(p) = prev {
+            if full_meta {
+                if let Ok(d) = fetch_json(&format!("{}/api/events?limit=1", API)) {
+                    snap.unseen = d["unseen"].as_i64().unwrap_or(0);
+                    snap.events_seen_id = d["seenId"].as_i64().unwrap_or(0);
+                }
+            } else if let Some(p) = prev {
                 snap.events = p.events.clone();
                 snap.events_seen_id = p.events_seen_id;
                 snap.unseen = p.unseen;
@@ -1610,7 +1743,12 @@ fn fetch_snapshot(
             }
         }
         Tab::Usage => {
-            if let Some(p) = prev {
+            if full_meta {
+                if let Ok(d) = fetch_json(&format!("{}/api/events?limit=1", API)) {
+                    snap.unseen = d["unseen"].as_i64().unwrap_or(0);
+                    snap.events_seen_id = d["seenId"].as_i64().unwrap_or(0);
+                }
+            } else if let Some(p) = prev {
                 snap.events = p.events.clone();
                 snap.events_seen_id = p.events_seen_id;
                 snap.unseen = p.unseen;
@@ -1816,10 +1954,11 @@ fn flag_known(code: &str) -> bool {
     matches!(
         code,
         "DE" | "FR" | "IT" | "NL" | "BE" | "RU" | "IE" | "AT" | "BG" | "HU" | "RO" | "PL"
-            | "UA" | "EE" | "LT" | "LV" | "LU" | "US" | "GB" | "CN" | "JP" | "TR" | "IR"
-            | "IN" | "ES" | "PT" | "SE" | "NO" | "FI" | "DK" | "GR" | "CA" | "SG" | "KR"
-            | "AU" | "BR" | "MY" | "AE" | "HK" | "PK" | "CH" | "CZ" | "TW" | "IL" | "MX"
-            | "ZA" | "ID" | "TH" | "VN" | "SA" | "NZ" | "AR" | "CL" | "SK" | "HR" | "SI"
+            | "UA" | "EE" | "LT" | "LV" | "LU" | "US" | "GB" | "UK" | "CN" | "JP" | "TR"
+            | "IR" | "IN" | "ES" | "PT" | "SE" | "NO" | "FI" | "DK" | "GR" | "CA" | "SG"
+            | "KR" | "AU" | "BR" | "MY" | "AE" | "HK" | "PK" | "CH" | "CZ" | "TW" | "IL"
+            | "MX" | "ZA" | "ID" | "TH" | "VN" | "SA" | "NZ" | "AR" | "CL" | "SK" | "HR"
+            | "SI"
     )
 }
 
@@ -1913,8 +2052,7 @@ fn is_local_host(host: &str) -> bool {
         || h.starts_with("127.")
         || h.starts_with("169.254.")
         || h.starts_with("fe80:")
-        || h.starts_with("fc")
-        || h.starts_with("fd")
+        || (h.contains(':') && (h.starts_with("fc") || h.starts_with("fd")))
         || h == "::1"
         || h == "localhost"
         || h.ends_with(".local")
@@ -2077,11 +2215,24 @@ fn draw_flag(p: &egui::Painter, rect: &egui::Rect, code: &str) {
             p.rect_filled(*rect, 0.0, blue);
             hstripe(p, rect, 0.5, 0.5, yellow);
         }
-        "EE" | "LT" | "LV" | "LU" => {
-            // generic three-stripe stand-ins
+        "EE" => {
             p.rect_filled(*rect, 0.0, blue);
             hstripe(p, rect, 1.0 / 3.0, 1.0 / 3.0, dark);
             hstripe(p, rect, 1.0 / 3.0, 2.0 / 3.0, white);
+        }
+        "LT" => {
+            p.rect_filled(*rect, 0.0, yellow);
+            hstripe(p, rect, 1.0 / 3.0, 1.0 / 3.0, green);
+            hstripe(p, rect, 1.0 / 3.0, 2.0 / 3.0, red);
+        }
+        "LV" => {
+            p.rect_filled(*rect, 0.0, Color32::from_rgb(158, 48, 57));
+            hstripe(p, rect, 0.22, 0.39, white);
+        }
+        "LU" => {
+            p.rect_filled(*rect, 0.0, red);
+            hstripe(p, rect, 1.0 / 3.0, 1.0 / 3.0, white);
+            hstripe(p, rect, 1.0 / 3.0, 2.0 / 3.0, Color32::from_rgb(56, 168, 224));
         }
         "US" => {
             p.rect_filled(*rect, 0.0, white);
@@ -2106,7 +2257,7 @@ fn draw_flag(p: &egui::Painter, rect: &egui::Rect, code: &str) {
                 blue,
             );
         }
-        "GB" => {
+        "GB" | "UK" => {
             p.rect_filled(*rect, 0.0, blue);
             p.line_segment(
                 [rect.left_top(), rect.right_bottom()],
@@ -2179,14 +2330,22 @@ fn draw_flag(p: &egui::Painter, rect: &egui::Rect, code: &str) {
             );
         }
         "NO" => {
-            p.rect_filled(*rect, 0.0, white);
+            p.rect_filled(*rect, 0.0, red);
             p.line_segment(
                 [egui::Pos2::new(rect.left() + rect.width() * 0.36, rect.top()), egui::Pos2::new(rect.left() + rect.width() * 0.36, rect.bottom())],
-                egui::Stroke::new(rect.height() * 0.26, blue),
+                egui::Stroke::new(rect.height() * 0.26, white),
             );
             p.line_segment(
                 [egui::Pos2::new(rect.left(), rect.center().y), egui::Pos2::new(rect.right(), rect.center().y)],
-                egui::Stroke::new(rect.height() * 0.26, blue),
+                egui::Stroke::new(rect.height() * 0.26, white),
+            );
+            p.line_segment(
+                [egui::Pos2::new(rect.left() + rect.width() * 0.36, rect.top()), egui::Pos2::new(rect.left() + rect.width() * 0.36, rect.bottom())],
+                egui::Stroke::new(rect.height() * 0.13, blue),
+            );
+            p.line_segment(
+                [egui::Pos2::new(rect.left(), rect.center().y), egui::Pos2::new(rect.right(), rect.center().y)],
+                egui::Stroke::new(rect.height() * 0.13, blue),
             );
         }
         "FI" => {
@@ -2488,6 +2647,7 @@ struct PacketlyApp {
     scale_cap: f64,
     show_scale: bool,
     sel_drag: Option<(f64, f64)>,
+    sel_drag_start_px: Option<f32>,
     traffic_sort: SortKey,
     traffic_filter: String,
     usage_sort: SortKey,
@@ -2519,6 +2679,16 @@ enum UiMsg {
     Refresh(Tab, RangeSel, UsagePeriod),
     Selection(Option<(f64, f64)>),
     AppDetail(Option<(i64, i64, i64)>),
+    SetQuota {
+        app_id: Option<i64>,
+        period: String,
+        limit_bytes: i64,
+    },
+    DeleteQuota {
+        app_id: Option<i64>,
+        period: String,
+    },
+    MarkAlertsSeen,
 }
 
 impl PacketlyApp {
@@ -2635,7 +2805,14 @@ impl PacketlyApp {
 
     fn nav(&mut self, ctx: &egui::Context) {
         let t = self.theme();
-        let unseen = self.snap.lock().unwrap().unseen;
+        let (unseen, selection_paused, conn_err) = {
+            let snap = self.snap.lock().unwrap();
+            (
+                snap.unseen,
+                self.tab == Tab::Graph && snap.sel.is_some(),
+                snap.error.clone(),
+            )
+        };
         egui::TopBottomPanel::top("nav")
             .frame(egui::Frame::none().fill(t.nav_bg).inner_margin(egui::Margin::symmetric(16.0, 8.0)))
             .show(ctx, |ui| {
@@ -2653,13 +2830,13 @@ impl PacketlyApp {
                                 .clicked()
                             {
                                 self.tab = tab;
+                                self.show_custom = false;
+                                self.show_scale = false;
                                 let _ = self.tx.send(UiMsg::Refresh(self.tab, self.sel.clone(), self.period));
                             }
                             ui.add_space(14.0);
                         }
                     });
-                    let selection_paused = self.tab == Tab::Graph
-                        && self.snap.lock().unwrap().sel.is_some();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if selection_paused {
                             ui.colored_label(
@@ -2673,6 +2850,13 @@ impl PacketlyApp {
                             .clicked()
                         {
                             self.settings_open = !self.settings_open;
+                        }
+                        if conn_err.is_some() {
+                            ui.add_space(8.0);
+                            ui.colored_label(
+                                t.danger,
+                                egui::RichText::new("⚠ Collector offline — retrying").size(11.5),
+                            );
                         }
                         ui.add_space(8.0);
 
@@ -2716,7 +2900,9 @@ impl PacketlyApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let custom_resp = ui.selectable_label(custom_active, "Custom…");
+                        let mut just_toggled_custom = false;
                         if custom_resp.clicked() {
+                            just_toggled_custom = true;
                             if on_usage {
                                 self.period = UsagePeriod::Custom;
                             }
@@ -2742,7 +2928,7 @@ impl PacketlyApp {
                         }
                         if self.show_custom {
                             let rect = custom_resp.rect;
-                            egui::Area::new(egui::Id::new("custom-calendar"))
+                            let area_resp = egui::Area::new(egui::Id::new("custom-calendar"))
                                 .order(egui::Order::Foreground)
                                 .fixed_pos(egui::Pos2::new(
                                     (rect.right() - 276.0).max(8.0),
@@ -2754,6 +2940,19 @@ impl PacketlyApp {
                                         calendar_body(ui, self);
                                     });
                                 });
+                            if !just_toggled_custom {
+                                let clicked_out = ctx.input(|i| i.pointer.primary_pressed())
+                                    && ctx
+                                        .input(|i| i.pointer.interact_pos())
+                                        .map(|p| {
+                                            !area_resp.response.rect.contains(p)
+                                                && !custom_resp.rect.contains(p)
+                                        })
+                                        .unwrap_or(false);
+                                if clicked_out {
+                                    self.show_custom = false;
+                                }
+                            }
                         }
                         ui.add_space(6.0);
                         if on_usage {
@@ -2763,7 +2962,17 @@ impl PacketlyApp {
                                     for pk in UsagePeriod::all() {
                                         if ui.selectable_label(self.period == pk, pk.label()).clicked() {
                                             self.period = pk;
-                                            self.show_custom = false;
+                                            if pk == UsagePeriod::Custom
+                                                && !matches!(self.sel, RangeSel::Custom(_, _))
+                                            {
+                                                self.show_custom = true;
+                                                self.cal_anchor = None;
+                                                use chrono::Datelike;
+                                                let dt = chrono::Local::now();
+                                                self.cal_view = (dt.year(), dt.month());
+                                            } else {
+                                                self.show_custom = false;
+                                            }
                                             let _ = self.tx.send(UiMsg::Refresh(
                                                 self.tab,
                                                 self.sel.clone(),
@@ -2803,13 +3012,14 @@ impl PacketlyApp {
             .show(ctx, |ui| {
                 let snap = self.snap.lock().unwrap().clone();
                 let sel_active = self.tab == Tab::Graph && snap.sel.is_some();
-                let (span_secs, total_in, total_out) = if let Some(sd) =
+                let (span_secs, total_in, total_out, lanwan) = if let Some(sd) =
                     snap.sel.as_ref().filter(|_| self.tab == Tab::Graph)
                 {
                     (
                         (sd.t1 - sd.t0).max(1.0),
                         sd.total_in,
                         sd.total_out,
+                        sd.lanwan,
                     )
                 } else {
                     (
@@ -2819,6 +3029,7 @@ impl PacketlyApp {
                             .unwrap_or(1.0),
                         snap.lanwan.lan_in + snap.lanwan.wan_in,
                         snap.lanwan.lan_out + snap.lanwan.wan_out,
+                        snap.lanwan,
                     )
                 };
 
@@ -2885,13 +3096,13 @@ impl PacketlyApp {
                     ui.vertical(|ui| {
                         let grand = (total_in + total_out).max(1.0);
                         for (label, i, o, color) in [
-                            ("WAN", snap.lanwan.wan_in, snap.lanwan.wan_out, t.out_c),
-                            ("LAN", snap.lanwan.lan_in, snap.lanwan.lan_out, t.in_c),
+                            ("WAN", lanwan.wan_in, lanwan.wan_out, t.out_c),
+                            ("LAN", lanwan.lan_in, lanwan.lan_out, t.in_c),
                         ] {
                             ui.horizontal(|ui| {
                                 ui.weak(egui::RichText::new(label).size(12.0));
                                 ui.weak(fmt_b(i + o));
-                                let w = ui.available_width() - 4.0;
+                                let w = (ui.available_width() - 4.0).max(20.0);
                                 let (rect, _) =
                                     ui.allocate_exact_size(egui::vec2(w, 5.0), egui::Sense::hover());
                                 let painter = ui.painter();
@@ -2916,8 +3127,10 @@ impl PacketlyApp {
                             let ver = traffic_ver(traffic);
                             let mini_series = {
                                 let mut cache = self.cache.lock().unwrap();
-                                let stale =
-                                    cache.mini.as_ref().map_or(true, |(v, _)| *v != ver);
+                                let stale = cache
+                                    .mini
+                                    .as_ref()
+                                    .map_or(true, |(v, th, _)| *v != ver || *th != self.theme_kind);
                                 if stale {
                                     let p = pivot(traffic, t.in_c, t.out_c);
                                     let mr = if p.bucket <= 1.5 { 2usize } else { 1usize };
@@ -2945,9 +3158,9 @@ impl PacketlyApp {
                                             }
                                         }
                                     }
-                                    cache.mini = Some((ver, Arc::new(curves)));
+                                    cache.mini = Some((ver, self.theme_kind, Arc::new(curves)));
                                 }
-                                cache.mini.as_ref().unwrap().1.clone()
+                                cache.mini.as_ref().unwrap().2.clone()
                             };
                             let mini_colors = [t.out_c, t.in_c];
                             let (mrect, _) = ui.allocate_exact_size(
@@ -3024,10 +3237,11 @@ impl PacketlyApp {
                 let ver = snap.traffic.as_ref().map(traffic_ver);
                 {
                     let mut cache = self.cache.lock().unwrap();
-                    if ver != Some(cache.version) {
+                    if ver != Some(cache.version) || cache.theme != self.theme_kind {
                         if let Some(tr) = &snap.traffic {
                             let p = pivot(tr, t.in_c, t.out_c);
                             cache.version = ver.unwrap_or(0);
+                            cache.theme = self.theme_kind;
                             cache.pivot = if p.series.is_empty() { None } else { Some(Arc::new(p)) };
                             cache.rendered = None;
                         }
@@ -3043,11 +3257,13 @@ impl PacketlyApp {
                         format!("cap {}", fmt_b_unit(self.scale_cap, active_bucket))
                     };
                     let resp = ui.button(format!("{lbl} ▾"));
+                    let mut just_toggled_scale = false;
                     if resp.clicked() {
+                        just_toggled_scale = true;
                         self.show_scale = !self.show_scale;
                     }
                     if self.show_scale {
-                        egui::Area::new(egui::Id::new("scale-menu"))
+                        let area_resp = egui::Area::new(egui::Id::new("scale-menu"))
                             .order(egui::Order::Foreground)
                             .fixed_pos(egui::Pos2::new(
                                 resp.rect.left(),
@@ -3100,6 +3316,7 @@ impl PacketlyApp {
                                                         .clicked()
                                                     {
                                                         self.scale_cap = val;
+                                                        self.show_scale = false;
                                                         self.save_prefs();
                                                     }
                                                 }
@@ -3107,6 +3324,19 @@ impl PacketlyApp {
                                     }
                                 });
                             });
+                        if !just_toggled_scale {
+                            let clicked_out = ctx.input(|i| i.pointer.primary_pressed())
+                                && ctx
+                                    .input(|i| i.pointer.interact_pos())
+                                    .map(|pt| {
+                                        !area_resp.response.rect.contains(pt)
+                                            && !resp.rect.contains(pt)
+                                    })
+                                    .unwrap_or(false);
+                            if clicked_out {
+                                self.show_scale = false;
+                            }
+                        }
                     }
                 });
 
@@ -3472,9 +3702,10 @@ impl PacketlyApp {
                                                     .x
                                                     .clamp(view_x0, view_x1);
                                                 self.sel_drag = Some((ts, ts));
+                                                self.sel_drag_start_px = Some(pos.x);
                                             }
                                         }
-                                    } else if down && over_plot {
+                                    } else if down && self.sel_drag.is_some() {
                                         if let (Some(pos), Some((s0, _))) =
                                             (pointer, self.sel_drag)
                                         {
@@ -3487,8 +3718,13 @@ impl PacketlyApp {
                                         }
                                     }
                                     if released {
+                                        let start_px = self.sel_drag_start_px.take();
                                         if let Some((s0, s1)) = self.sel_drag.take() {
-                                            if (s1 - s0).abs() >= 1.5 {
+                                            let dragged_px = pointer
+                                                .zip(start_px)
+                                                .map(|(p, x0)| (p.x - x0).abs())
+                                                .unwrap_or(0.0);
+                                            if dragged_px >= 6.0 && (s1 - s0).abs() > 0.0 {
                                                 let _ = self.tx.send(UiMsg::Selection(Some((
                                                     s0.min(s1),
                                                     s0.max(s1),
@@ -3527,23 +3763,34 @@ impl PacketlyApp {
                                 if let Some(sd) = &snap.sel {
                                     if self.sel_drag.is_none() {
                                         let mut apps: Vec<SelApp> = sd.apps.clone();
+                                        let tie = |a: &SelApp, b: &SelApp| {
+                                            a.name
+                                                .to_lowercase()
+                                                .cmp(&b.name.to_lowercase())
+                                                .then_with(|| a.app_id.cmp(&b.app_id))
+                                        };
                                         match self.sel_sort {
-                                            SortKey::Name => apps.sort_by(|a, b| {
-                                                a.name.to_lowercase()
-                                                    .cmp(&b.name.to_lowercase())
-                                            }),
+                                            SortKey::Name => apps.sort_by(tie),
                                             SortKey::Hosts => apps.sort_by(|a, b| {
-                                                b.host_count.cmp(&a.host_count)
+                                                b.host_count.cmp(&a.host_count).then_with(|| tie(a, b))
                                             }),
                                             SortKey::Down => apps.sort_by(|a, b| {
                                                 b.in_bytes
                                                     .partial_cmp(&a.in_bytes)
                                                     .unwrap_or(std::cmp::Ordering::Equal)
+                                                    .then_with(|| tie(a, b))
                                             }),
-                                            _ => apps.sort_by(|a, b| {
+                                            SortKey::Up => apps.sort_by(|a, b| {
+                                                b.out_bytes
+                                                    .partial_cmp(&a.out_bytes)
+                                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                                    .then_with(|| tie(a, b))
+                                            }),
+                                            SortKey::Total => apps.sort_by(|a, b| {
                                                 (b.in_bytes + b.out_bytes)
                                                     .partial_cmp(&(a.in_bytes + a.out_bytes))
                                                     .unwrap_or(std::cmp::Ordering::Equal)
+                                                    .then_with(|| tie(a, b))
                                             }),
                                         }
                                         let mut sel_peak = 0.0_f64;
@@ -3655,7 +3902,7 @@ impl PacketlyApp {
                                                                 )
                                                                 .width(86.0)
                                                                 .show_ui(ui, |ui| {
-                                                                    for k in SortKey::detail_keys() {
+                                                                    for k in SortKey::sel_keys() {
                                                                         ui.selectable_value(
                                                                             &mut self.sel_sort,
                                                                             k,
@@ -3745,9 +3992,12 @@ impl PacketlyApp {
                                                                 {
                                                                     flag_ui(ui, rg);
                                                                 }
-                                                                ui.label(
-                                                                    egui::RichText::new(&h.label)
-                                                                        .size(11.5),
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&h.label)
+                                                                            .size(11.5),
+                                                                    )
+                                                                    .truncate(),
                                                                 );
                                                                 ui.with_layout(
                                                                     egui::Layout::right_to_left(
@@ -4035,6 +4285,11 @@ impl PacketlyApp {
                                     .iter()
                                     .map(|r| r.in_bytes + r.out_bytes)
                                     .fold(1.0_f64, f64::max);
+                                let col_total = rows
+                                    .iter()
+                                    .map(|r| r.in_bytes + r.out_bytes)
+                                    .sum::<f64>()
+                                    .max(1.0);
                                 let col_w = (ui.available_width() - 4.0).max(120.0);
                                 let row_h = 32.0_f32;
 
@@ -4230,7 +4485,7 @@ impl PacketlyApp {
                                             ui.weak(
                                                 egui::RichText::new(format!(
                                                     "({:.1}%)",
-                                                    (total / col_max * 100.0).min(100.0)
+                                                    (total / col_total * 100.0).min(100.0)
                                                 ))
                                                 .size(11.0)
                                                 .color(t.dim),
@@ -4429,13 +4684,16 @@ impl PacketlyApp {
         } else {
             srgb_alpha(egui::Color32::BLACK, 0.075)
         };
-        let inset_fill = if dark_theme {
+        let is_elite = self.theme_kind == ThemeKind::Elite;
+        let inset_fill = if is_elite {
             egui::Color32::from_rgb(24, 33, 50)
         } else {
             t.card2
         };
-        let val_color = if dark_theme {
+        let val_color = if is_elite {
             egui::Color32::from_rgb(186, 198, 224)
+        } else if dark_theme {
+            egui::Color32::from_rgb(200, 206, 212)
         } else {
             t.text
         };
@@ -5353,27 +5611,11 @@ impl PacketlyApp {
                                                                     .on_hover_text("Delete quota")
                                                                     .clicked()
                                                                 {
-                                                                    let mut url = format!(
-                                                                        "{}/api/quotas?period={}",
-                                                                        API, q.period
-                                                                    );
-                                                                    if let Some(id) = q.app_id {
-                                                                        url.push_str(&format!(
-                                                                            "&appId={}",
-                                                                            id
-                                                                        ));
-                                                                    }
-                                                                    let _ = ureq::delete(&url)
-                                                                        .timeout(
-                                                                            Duration::from_secs(5),
-                                                                        )
-                                                                        .call();
                                                                     let _ = app.tx.send(
-                                                                        UiMsg::Refresh(
-                                                                            app.tab,
-                                                                            app.sel.clone(),
-                                                                            app.period,
-                                                                        ),
+                                                                        UiMsg::DeleteQuota {
+                                                                            app_id: q.app_id,
+                                                                            period: q.period.clone(),
+                                                                        },
                                                                     );
                                                                 }
                                                             },
@@ -5522,19 +5764,24 @@ impl PacketlyApp {
                                     submit_quota = true;
                                 }
                                 egui::ComboBox::from_id_source("quota_unit")
-                                    .selected_text(if app.quota_unit == 1073741824 {
+                                    .selected_text(if app.quota_unit == 1_000_000_000 {
                                         "GB"
                                     } else {
                                         "MB"
                                     })
                                     .width(50.0)
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut app.quota_unit, 1048576, "MB");
-                                        ui.selectable_value(&mut app.quota_unit, 1073741824, "GB");
+                                        ui.selectable_value(&mut app.quota_unit, 1_000_000, "MB");
+                                        ui.selectable_value(&mut app.quota_unit, 1_000_000_000, "GB");
                                     });
+                                let set_txt = if app.theme_kind == ThemeKind::Elite {
+                                    egui::Color32::from_rgb(15, 21, 36)
+                                } else {
+                                    egui::Color32::WHITE
+                                };
                                 let btn = egui::Button::new(
                                     egui::RichText::new("Set")
-                                        .color(egui::Color32::WHITE)
+                                        .color(set_txt)
                                         .strong(),
                                 )
                                 .fill(t.accent);
@@ -5546,26 +5793,23 @@ impl PacketlyApp {
                             if submit_quota {
                                 match app.quota_value.trim().parse::<f64>() {
                                     Ok(n) if n > 0.0 && n.is_finite() => {
-                                        let body = serde_json::json!({
-                                            "appId": if app.quota_app.is_empty() {
-                                                serde_json::Value::Null
-                                            } else {
-                                                serde_json::json!(app.quota_app.parse::<i64>().unwrap_or(0))
-                                            },
-                                            "period": app.quota_period,
-                                            "limitBytes": (n * app.quota_unit as f64) as i64,
+                                        let app_id = if app.quota_app.is_empty() {
+                                            None
+                                        } else {
+                                            app.quota_app.parse::<i64>().ok()
+                                        };
+                                        let limit_bytes = (n * app.quota_unit as f64).round() as i64;
+                                        {
+                                            let mut f = app.flags.lock().unwrap();
+                                            f.quota_err = None;
+                                        }
+                                        let _ = app.tx.send(UiMsg::SetQuota {
+                                            app_id,
+                                            period: app.quota_period.clone(),
+                                            limit_bytes,
                                         });
-                                        let _ = ureq::post(&format!("{}/api/quotas", API))
-                                            .timeout(Duration::from_secs(5))
-                                            .send_json(body)
-                                            .ok();
                                         app.quota_value.clear();
                                         app.quota_err = None;
-                                        let _ = app.tx.send(UiMsg::Refresh(
-                                            app.tab,
-                                            app.sel.clone(),
-                                            app.period,
-                                        ));
                                     }
                                     _ => {
                                         app.quota_err =
@@ -5573,7 +5817,8 @@ impl PacketlyApp {
                                     }
                                 }
                             }
-                            if let Some(ref err) = app.quota_err {
+                            let remote_err = app.flags.lock().unwrap().quota_err.clone();
+                            if let Some(ref err) = app.quota_err.as_ref().or(remote_err.as_ref()) {
                                 ui.add_space(3.0);
                                 ui.label(
                                     egui::RichText::new(err.as_str())
@@ -5676,19 +5921,26 @@ impl PacketlyApp {
         } else {
             t.border
         };
-        let pill_bg = if dark { t.card2 } else { t.card2 };
-        let pill_hover = if dark {
+        let is_elite = self.theme_kind == ThemeKind::Elite;
+        let pill_bg = t.card2;
+        let pill_hover = if is_elite {
             egui::Color32::from_rgb(42, 54, 80)
+        } else if dark {
+            egui::Color32::from_rgb(36, 42, 39)
         } else {
             egui::Color32::from_rgb(232, 238, 240)
         };
-        let strong_col = if dark {
+        let strong_col = if is_elite {
             egui::Color32::from_rgb(242, 246, 255)
+        } else if dark {
+            t.text
         } else {
             egui::Color32::from_rgb(15, 23, 42)
         };
-        let body_col = if dark {
+        let body_col = if is_elite {
             egui::Color32::from_rgb(178, 189, 210)
+        } else if dark {
+            t.dim
         } else {
             egui::Color32::from_rgb(75, 85, 99)
         };
@@ -5930,12 +6182,7 @@ impl PacketlyApp {
                             mtext_col,
                         );
                         if has_unread && mresp.clicked() {
-                            let _ = ureq::post(&format!("{}/api/events/seen", API)).call();
-                            let _ = self.tx.send(UiMsg::Refresh(
-                                self.tab,
-                                self.sel.clone(),
-                                self.period,
-                            ));
+                            let _ = self.tx.send(UiMsg::MarkAlertsSeen);
                         }
                     });
                 });
@@ -6140,7 +6387,7 @@ impl PacketlyApp {
                                         let time_galley = painter.layout_no_wrap(
                                             time_str,
                                             egui::FontId::proportional(11.0),
-                                            if dark {
+                                            if self.theme_kind == ThemeKind::Elite {
                                                 egui::Color32::from_rgb(122, 134, 158)
                                             } else {
                                                 t.dim
@@ -6332,7 +6579,7 @@ impl PacketlyApp {
 
         // ---- Floating Filter Dropdown Menu (Severity & Alert Type with counts) ----
         if self.alert_filter_open {
-            let menu_bg = if dark {
+            let menu_bg = if self.theme_kind == ThemeKind::Elite {
                 egui::Color32::from_rgb(36, 44, 68)
             } else {
                 t.card
@@ -6488,7 +6735,6 @@ impl PacketlyApp {
                 });
 
             if !just_opened_filter {
-                let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 let clicked_out = ctx.input(|i| i.pointer.primary_pressed())
                     && ctx
                         .input(|i| i.pointer.interact_pos())
@@ -6496,7 +6742,7 @@ impl PacketlyApp {
                             !area_resp.response.rect.contains(p) && !filter_btn_rect.contains(p)
                         })
                         .unwrap_or(false);
-                if esc || clicked_out {
+                if clicked_out {
                     self.alert_filter_open = false;
                 }
             }
@@ -6504,7 +6750,7 @@ impl PacketlyApp {
 
         // ---- Floating Time Range Dropdown Menu (All Time / Day / Week / Month) ----
         if self.alert_range_open {
-            let menu_bg = if dark {
+            let menu_bg = if self.theme_kind == ThemeKind::Elite {
                 egui::Color32::from_rgb(36, 44, 68)
             } else {
                 t.card
@@ -6616,7 +6862,6 @@ impl PacketlyApp {
                 });
 
             if !just_opened_range {
-                let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 let clicked_out = ctx.input(|i| i.pointer.primary_pressed())
                     && ctx
                         .input(|i| i.pointer.interact_pos())
@@ -6624,7 +6869,7 @@ impl PacketlyApp {
                             !area_resp.response.rect.contains(p) && !range_btn_rect.contains(p)
                         })
                         .unwrap_or(false);
-                if esc || clicked_out {
+                if clicked_out {
                     self.alert_range_open = false;
                 }
             }
@@ -7136,6 +7381,27 @@ fn prefs_file() -> std::path::PathBuf {
 
 impl eframe::App for PacketlyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.settings_open {
+                self.settings_open = false;
+            } else if self.alert_filter_open || self.alert_range_open {
+                self.alert_filter_open = false;
+                self.alert_range_open = false;
+            } else if self.show_custom || self.show_scale {
+                self.show_custom = false;
+                self.show_scale = false;
+            } else {
+                let (has_detail, has_sel) = {
+                    let s = self.snap.lock().unwrap();
+                    (s.app_detail.is_some(), s.sel.is_some())
+                };
+                if has_detail {
+                    let _ = self.tx.send(UiMsg::AppDetail(None));
+                } else if has_sel {
+                    let _ = self.tx.send(UiMsg::Selection(None));
+                }
+            }
+        }
         let t = self.theme();
         Self::apply_visuals(ctx, &t);
         self.nav(ctx);
@@ -7166,10 +7432,6 @@ impl eframe::App for PacketlyApp {
 impl PacketlyApp {
     fn settings_dialog(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.settings_open = false;
             return;
         }
         let t = self.theme();
@@ -7298,7 +7560,7 @@ impl PacketlyApp {
                                             .clicked()
                                         {
                                             self.zoom = z;
-                                            ctx.set_pixels_per_point(z);
+                                            ctx.set_zoom_factor(z);
                                             self.save_prefs();
                                         }
                                     }
@@ -7453,12 +7715,76 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
     })
 }
 
-fn main() -> eframe::Result {
-    let guard = std::net::TcpListener::bind("127.0.0.1:8913");
-    if guard.is_err() {
-        return Ok(());
+#[cfg(windows)]
+mod single_instance {
+    use std::ffi::c_void;
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
     }
-    let _guard = guard.unwrap();
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    pub struct Guard(*mut c_void);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn acquire() -> Option<Guard> {
+        let name = to_wide("Local\\PacketlyUI_SingleInstance_v1");
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let title = to_wide("Packetly");
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if !hwnd.is_null() {
+                unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Guard(handle))
+    }
+}
+
+#[cfg(not(windows))]
+mod single_instance {
+    pub struct Guard;
+    pub fn acquire() -> Option<Guard> {
+        Some(Guard)
+    }
+}
+
+fn main() -> eframe::Result {
+    let Some(_guard) = single_instance::acquire() else {
+        return Ok(());
+    };
 
     let snap: Arc<Mutex<Arc<Snapshot>>> = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
     let flags: Arc<Mutex<UiFlags>> = Arc::new(Mutex::new(UiFlags::default()));
@@ -7522,15 +7848,6 @@ fn main() -> eframe::Result {
                         _ => ThemeKind::Dark,
                     }
                 }
-                "dark" => {
-                    if theme_kind == ThemeKind::Dark {
-                        theme_kind = if v.trim() != "false" {
-                            ThemeKind::Dark
-                        } else {
-                            ThemeKind::Light
-                        };
-                    }
-                }
                 _ => {}
             }
         }
@@ -7539,6 +7856,7 @@ fn main() -> eframe::Result {
 
     {
         let snap = snap.clone();
+        let flags_worker = flags.clone();
         let ui_ctx = ui_ctx.clone();
         let mut icon_cache: HashMap<i64, Vec<u8>> = HashMap::new();
         let mut icon_retry: HashMap<i64, (u8, std::time::Instant)> = HashMap::new();
@@ -7582,6 +7900,42 @@ fn main() -> eframe::Result {
                             detail_dirty = true;
                             detail_only_wake = true;
                         }
+                        UiMsg::SetQuota {
+                            app_id,
+                            period: q_period,
+                            limit_bytes,
+                        } => {
+                            let body = serde_json::json!({
+                                "appId": app_id,
+                                "period": q_period,
+                                "limitBytes": limit_bytes,
+                            });
+                            let res = api_post_json(&format!("{}/api/quotas", API), &body);
+                            {
+                                let mut f = flags_worker.lock().unwrap();
+                                f.quota_err = res.err().map(|e| format!("Failed to save quota: {}", e));
+                            }
+                            tick = 0;
+                        }
+                        UiMsg::DeleteQuota {
+                            app_id,
+                            period: q_period,
+                        } => {
+                            let mut url = format!("{}/api/quotas?period={}", API, q_period);
+                            if let Some(id) = app_id {
+                                url.push_str(&format!("&appId={}", id));
+                            }
+                            let res = api_delete(&url);
+                            {
+                                let mut f = flags_worker.lock().unwrap();
+                                f.quota_err = res.err().map(|e| format!("Failed to delete quota: {}", e));
+                            }
+                            tick = 0;
+                        }
+                        UiMsg::MarkAlertsSeen => {
+                            let _ = api_post_empty(&format!("{}/api/events/seen", API));
+                            tick = 0;
+                        }
                         UiMsg::Selection(s) => match s {
                             None => {
                                 sel_data = None;
@@ -7610,6 +7964,18 @@ fn main() -> eframe::Result {
                                             })
                                             .collect()
                                     })
+                                })
+                                .unwrap_or_default();
+                                let lanwan = fetch_json(&format!(
+                                    "{}/api/traffic?range=custom&from={}&to={}&group=lan",
+                                    API, t0 as i64, t1 as i64
+                                ))
+                                .ok()
+                                .map(|d| LanWan {
+                                    lan_in: d["lanIn"].as_f64().unwrap_or(0.0),
+                                    lan_out: d["lanOut"].as_f64().unwrap_or(0.0),
+                                    wan_in: d["wanIn"].as_f64().unwrap_or(0.0),
+                                    wan_out: d["wanOut"].as_f64().unwrap_or(0.0),
                                 })
                                 .unwrap_or_default();
                                 // apps with host counts + exact totals for the selected period
@@ -7651,6 +8017,7 @@ fn main() -> eframe::Result {
                                     t1,
                                     total_in,
                                     total_out,
+                                    lanwan,
                                     hosts,
                                     apps,
                                 });
@@ -7705,10 +8072,10 @@ fn main() -> eframe::Result {
                         }
                         let mut icon_added = false;
                         for aid in p_want.into_iter().take(24) {
-                            if let Ok(resp) = ureq::get(&format!("{}/api/icon?app_id={}", API, aid))
-                                .timeout(Duration::from_secs(2))
-                                .call()
-                            {
+                            if let Ok(resp) = api_get(
+                                &format!("{}/api/icon?app_id={}", API, aid),
+                                Duration::from_secs(2),
+                            ) {
                                 if resp.status() == 200 {
                                     let mut bytes = Vec::new();
                                     use std::io::Read;
@@ -7751,10 +8118,10 @@ fn main() -> eframe::Result {
                         .ok()
                         .map(|d| parse_appinfo(&d, aid, f, t));
                         if aid > 0 && !icon_cache.contains_key(&aid) {
-                            if let Ok(resp) = ureq::get(&format!("{}/api/icon?app_id={}", API, aid))
-                                .timeout(Duration::from_secs(2))
-                                .call()
-                            {
+                            if let Ok(resp) = api_get(
+                                &format!("{}/api/icon?app_id={}", API, aid),
+                                Duration::from_secs(2),
+                            ) {
                                 if resp.status() == 200 {
                                     let mut bytes = Vec::new();
                                     use std::io::Read;
@@ -7871,10 +8238,10 @@ fn main() -> eframe::Result {
                             break;
                         }
                         fetched += 1;
-                        match ureq::get(&format!("{}/api/icon?app_id={}", API, id))
-                            .timeout(Duration::from_secs(3))
-                            .call()
-                        {
+                        match api_get(
+                            &format!("{}/api/icon?app_id={}", API, id),
+                            Duration::from_secs(3),
+                        ) {
                             Ok(resp) => {
                                 if resp.status() == 200 {
                                     let mut bytes = Vec::new();
@@ -7960,7 +8327,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            cc.egui_ctx.set_pixels_per_point(zoom0);
+            cc.egui_ctx.set_zoom_factor(zoom0);
             *ctx_holder.lock().unwrap() = Some(cc.egui_ctx.clone());
             Ok(Box::new(PacketlyApp {
                 tab: Tab::Graph,
@@ -7975,6 +8342,7 @@ fn main() -> eframe::Result {
                 tx,
                 cache: Mutex::new(ChartCache {
                     version: 0,
+                    theme: theme_kind,
                     pivot: None,
                     rendered: None,
                     mini: None,
@@ -7984,12 +8352,13 @@ fn main() -> eframe::Result {
                 quota_app: String::new(),
                 quota_period: "daily".to_string(),
                 quota_value: String::new(),
-                quota_unit: 1048576,
+                quota_unit: 1_000_000,
                 quota_err: None,
                 auto_scale,
                 scale_cap,
                 show_scale: false,
                 sel_drag: None,
+                sel_drag_start_px: None,
                 traffic_sort: SortKey::Total,
                 traffic_filter: String::new(),
                 usage_sort: SortKey::Total,
@@ -8077,13 +8446,6 @@ impl PacketlyApp {
             snap.app_detail.clone()
         };
         let Some(d) = detail else { return };
-        if !self.alert_filter_open
-            && !self.alert_range_open
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            let _ = self.tx.send(UiMsg::AppDetail(None));
-            return;
-        }
         let t = self.theme();
         let dark = t.text.r() > 128;
         egui::Area::new(egui::Id::new("app-detail"))
@@ -8237,7 +8599,7 @@ impl PacketlyApp {
                                         .selected_text(self.detail_sort.label())
                                         .width(86.0)
                                         .show_ui(ui, |ui| {
-                                            for k in SortKey::detail_keys() {
+                                            for k in SortKey::host_keys() {
                                                 ui.selectable_value(
                                                     &mut self.detail_sort,
                                                     k,
@@ -8347,5 +8709,86 @@ impl PacketlyApp {
                         }
                     });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_host_rejects_fc_fd_domains_and_accepts_private_ips() {
+        assert!(!is_local_host("fcm.googleapis.com"));
+        assert!(!is_local_host("fd.example.com"));
+        assert!(!is_local_host("1.1.1.1"));
+        assert!(is_local_host("192.168.1.10"));
+        assert!(is_local_host("10.0.0.1"));
+        assert!(is_local_host("172.16.5.2"));
+        assert!(!is_local_host("172.32.0.1"));
+        assert!(is_local_host("fd00::1"));
+        assert!(is_local_host("fe80::1"));
+        assert!(is_local_host("::1"));
+        assert!(is_local_host("printer.local"));
+    }
+
+    #[test]
+    fn rebin_and_bucket_unit_behave_cleanly() {
+        assert_eq!(rebin_factor(300, 1.0), 1);
+        assert_eq!(rebin_factor(1440, 60.0), 5);
+        assert_eq!(bucket_unit(1.0), "/s");
+        assert_eq!(bucket_unit(60.0), "/m");
+        assert_eq!(bucket_unit(300.0), "/5m");
+        assert_eq!(bucket_unit(1800.0), "/30m");
+        assert_eq!(bucket_unit(3600.0), "/h");
+        assert_eq!(bucket_unit(86400.0), "/d");
+    }
+
+    #[test]
+    fn fmt_b_uses_decimal_units() {
+        assert_eq!(fmt_b(512.0), "512 B");
+        assert_eq!(fmt_b(1_500.0), "1.50 KB");
+        assert_eq!(fmt_b(1_000_000.0), "1.00 MB");
+        assert_eq!(fmt_b(1_000_000_000.0), "1.00 GB");
+    }
+
+    #[test]
+    fn sort_traffic_rows_is_deterministic_on_ties() {
+        let mut rows = vec![
+            TrafficRow {
+                label: "Zed".into(),
+                sub: None,
+                icon: RowIcon::App(2),
+                in_bytes: 500.0,
+                out_bytes: 500.0,
+            },
+            TrafficRow {
+                label: "Alpha".into(),
+                sub: None,
+                icon: RowIcon::App(1),
+                in_bytes: 200.0,
+                out_bytes: 800.0,
+            },
+        ];
+        sort_traffic_rows(&mut rows, SortKey::Total);
+        assert_eq!(rows[0].label, "Alpha");
+        sort_traffic_rows(&mut rows, SortKey::Down);
+        assert_eq!(rows[0].label, "Zed");
+        sort_traffic_rows(&mut rows, SortKey::Up);
+        assert_eq!(rows[0].label, "Alpha");
+    }
+
+    #[test]
+    fn local_day_bounds_cover_single_calendar_day() {
+        let (s, e) = local_day_bounds(2026, 6, 15);
+        assert!(e >= s + 86399 - 3600);
+        assert_eq!(local_date_of(s), local_date_of(e));
+        assert_ne!(local_date_of(s), local_date_of(e + 1));
+    }
+
+    #[test]
+    fn flags_support_uk_and_baltics() {
+        for code in ["GB", "UK", "NO", "EE", "LT", "LV", "LU"] {
+            assert!(flag_known(code), "missing flag for {}", code);
+        }
     }
 }

@@ -31,11 +31,30 @@ foreach ($old in @(
     (Join-Path $smPrograms 'GWLite Dashboard.lnk')
 )) { if (Test-Path $old) { Remove-Item $old -Force } }
 
-# full collector payload (dlls, native libs, wwwroot) + UI + icon
-Get-ChildItem $root -Exclude 'packetly-ui.exe', 'packetly.ico', 'INSTALL.txt' |
+# full collector payload (dlls, native libs) + UI + icon
+Get-ChildItem $root -Exclude 'packetly-ui.exe', 'packetly.ico', 'INSTALL.txt', 'scripts' |
     Copy-Item -Destination $dest -Recurse -Force
 Copy-Item (Join-Path $root 'packetly-ui.exe') $dest -Force
 Copy-Item (Join-Path $root 'packetly.ico') $dest -Force
+
+# Reserve loopback port 8912 persistently so Hyper-V / WSL2 dynamic port
+# exclusions cannot claim it across reboots (UI no longer uses port 8913).
+try {
+    $null = cmd /c "netsh int ipv4 add excludedportrange protocol=tcp startport=8912 numberofports=1 store=persistent 2>&1"
+    if ($LASTEXITCODE -ne 0) {
+        $winnat = Get-Service -Name winnat -ErrorAction SilentlyContinue
+        if ($winnat -and $winnat.Status -eq 'Running') {
+            Stop-Service -Name winnat -Force -ErrorAction Stop
+            try {
+                $null = cmd /c "netsh int ipv4 add excludedportrange protocol=tcp startport=8912 numberofports=1 store=persistent 2>&1"
+            } finally {
+                Start-Service -Name winnat -ErrorAction SilentlyContinue
+            }
+        }
+    }
+} catch {
+    Write-Warning "Could not reserve TCP port 8912 via netsh: $($_.Exception.Message)"
+}
 
 Write-Host "Installed to $dest"
 

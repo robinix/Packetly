@@ -76,12 +76,28 @@ internal sealed class TrafficWriter
             entries.Add((k, v.In, v.Out, path.Length > 0 ? path : null));
         }
 
-        var hasResolved = entries.Where(e => e.Path != null)
-            .Select(e => (e.Key.Proto, e.Key.Host, e.Key.Port)).ToHashSet();
+        var resolvedByEndpoint = new Dictionary<(int Proto, string Host, int Port), List<(long In, long Out)>>();
+        foreach (var e in entries)
+        {
+            if (e.Path == null) continue;
+            var ep = (e.Key.Proto, e.Key.Host, e.Key.Port);
+            if (!resolvedByEndpoint.TryGetValue(ep, out var list))
+            {
+                list = new List<(long, long)>();
+                resolvedByEndpoint[ep] = list;
+            }
+            list.Add((e.In, e.Out));
+        }
+
+        if (_ownerFixes.Count > 4096) _ownerFixes.Clear();
+        if (_diagSeen.Count > 4096) _diagSeen.Clear();
+
         var rows = new List<(int AppId, byte[] Host, int Port, int Proto, long In, long Out)>();
         foreach (var e in entries)
         {
-            if (e.Path == null && hasResolved.Contains((e.Key.Proto, e.Key.Host, e.Key.Port))) continue;
+            if (e.Path == null && resolvedByEndpoint.TryGetValue((e.Key.Proto, e.Key.Host, e.Key.Port), out var matched)
+                && matched.Any(r => IsLikelyRelayCopy(e.In, e.Out, r.In, r.Out)))
+                continue;
             var ipBytes = IPAddress.Parse(e.Key.Host).GetAddressBytes();
             var path = e.Path;
             if (path == null)
@@ -118,6 +134,14 @@ internal sealed class TrafficWriter
             rows.Add((appId, ipBytes, e.Key.Port, e.Key.Proto, e.In, e.Out));
         }
         if (rows.Count > 0) _db.InsertBuckets("traffic_1s", ts, rows);
+    }
+
+    internal static bool IsLikelyRelayCopy(long uIn, long uOut, long rIn, long rOut)
+    {
+        if ((uIn > 0) != (rIn > 0) || (uOut > 0) != (rOut > 0)) return false;
+        long tolIn = Math.Max(256, rIn / 10);
+        long tolOut = Math.Max(256, rOut / 10);
+        return Math.Abs(uIn - rIn) <= tolIn && Math.Abs(uOut - rOut) <= tolOut;
     }
 
     public readonly record struct LivePoint(long Ts, long In, long Out);

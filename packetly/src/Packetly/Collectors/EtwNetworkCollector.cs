@@ -18,9 +18,11 @@ namespace Packetly.Collectors;
 internal sealed class EtwNetworkCollector : IDisposable
 {
     private TraceEventSession? _session;
+    private ETWTraceEventSource? _source;
     private Thread? _thread;
+    private volatile bool _running;
 
-    public bool Running { get; private set; }
+    public bool Running => _running;
     public string? Error { get; private set; }
 
     public bool Start(Action<FlowEvent> onEvent)
@@ -38,12 +40,13 @@ internal sealed class EtwNetworkCollector : IDisposable
             return false;
         }
 
-        Running = true;
+        _running = true;
         _thread = new Thread(() =>
         {
             try
             {
                 using var source = new ETWTraceEventSource(KernelTraceEventParser.KernelSessionName, TraceEventSourceType.Session);
+                _source = source;
 
                 // IPv4 TCP: PID u32, size u32, daddr 4B, saddr 4B, dport u16, sport u16
                 source.Kernel.TcpIpSend += d => Emit(onEvent, d, V4: true, isSend: true, proto: 6);
@@ -66,7 +69,8 @@ internal sealed class EtwNetworkCollector : IDisposable
             }
             finally
             {
-                Running = false;
+                _source = null;
+                _running = false;
             }
         })
         {
@@ -79,8 +83,10 @@ internal sealed class EtwNetworkCollector : IDisposable
 
     public void Stop()
     {
+        try { _source?.StopProcessing(); } catch { }
         try { _session?.Stop(); } catch { /* session may already be gone */ }
         _thread?.Join(3000);
+        _running = false;
         _session?.Dispose();
         _session = null;
     }
@@ -92,7 +98,7 @@ internal sealed class EtwNetworkCollector : IDisposable
         if (d.EventDataLength < (V4 ? 20 : 44)) return;
 
         int pid = Marshal.ReadInt32(d.DataStart, 0);
-        long size = Marshal.ReadInt32(d.DataStart, 4);
+        long size = unchecked((uint)Marshal.ReadInt32(d.DataStart, 4));
         if (size <= 0) return;
         if (pid == 0) pid = d.ProcessID; // payload pid should always exist; header is a fallback
 

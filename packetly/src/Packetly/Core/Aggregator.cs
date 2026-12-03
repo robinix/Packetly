@@ -27,7 +27,12 @@ internal sealed class Aggregator
 
     private void RollTier(string src, string dst, string watermarkKey, long bucket, long nowUtc)
     {
-        var completeTo = nowUtc - nowUtc % bucket; // only full buckets
+        // Leave a 5-second grace lag so late/in-flight 1s buckets are flushed
+        // before the watermark advances past the bucket boundary.
+        const long GraceSeconds = 5;
+        var safeNow = nowUtc - GraceSeconds;
+        if (safeNow <= 0) return;
+        var completeTo = safeNow - safeNow % bucket; // only settled full buckets
         var wm = _db.GetMetaLong(watermarkKey, 0);
         if (completeTo <= wm) return;
         _db.Rollup(src, dst, wm, completeTo, bucket);

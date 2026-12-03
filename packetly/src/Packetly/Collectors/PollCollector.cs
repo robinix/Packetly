@@ -13,14 +13,17 @@ namespace Packetly.Collectors;
 internal sealed class PollCollector : IDisposable
 {
     private readonly Dictionary<(uint La, ushort Lp, uint Ra, ushort Rp), (ulong In, ulong Out)> _last = new();
+    private readonly HashSet<(uint La, ushort Lp, uint Ra, ushort Rp)> _enabled = new();
     private Thread? _thread;
     private volatile bool _stop;
+    private volatile bool _running;
 
-    public bool Running { get; private set; }
+    public bool Running => _running;
 
     public void Start(Action<FlowEvent> onEvent)
     {
-        Running = true;
+        _stop = false;
+        _running = true;
         _thread = new Thread(() => Loop(onEvent)) { IsBackground = true, Name = "packetly-poll" };
         _thread.Start();
     }
@@ -29,6 +32,7 @@ internal sealed class PollCollector : IDisposable
     {
         _stop = true;
         _thread?.Join(2000);
+        _running = false;
     }
 
     public void Dispose() => Stop();
@@ -47,7 +51,7 @@ internal sealed class PollCollector : IDisposable
             }
             Thread.Sleep(1000);
         }
-        Running = false;
+        _running = false;
     }
 
     private void Poll(Action<FlowEvent> onEvent, DateTimeOffset now)
@@ -85,19 +89,32 @@ internal sealed class PollCollector : IDisposable
 
                 var tcpRow = new NativeMethods.MIB_TCPROW
                 {
-                    State = 0,
+                    State = NativeMethods.TCP_STATE_ESTABLISHED,
                     LocalAddr = row.LocalAddr,
                     LocalPort = row.LocalPort,
                     RemoteAddr = row.RemoteAddr,
                     RemotePort = row.RemotePort,
                 };
+                if (_enabled.Add(key))
+                {
+                    var rw = new byte[] { 1 }; // TCP_ESTATS_DATA_RW_v0 { BOOLEAN EnableCollection = TRUE }
+                    if (NativeMethods.SetPerTcpConnectionEStats(ref tcpRow, NativeMethods.TCP_ESTATS_DATA_STATS,
+                            rw, 0, rw.Length, 0) != 0)
+                    {
+                        _enabled.Remove(key);
+                        continue;
+                    }
+                }
                 var rod = new byte[NativeMethods.TCP_ESTATS_DATA_ROD_V0_SIZE];
                 if (NativeMethods.GetPerTcpConnectionEStats(ref tcpRow, NativeMethods.TCP_ESTATS_DATA_STATS,
-                        IntPtr.Zero, 0, 0, rod, 0, rod.Length, IntPtr.Zero, IntPtr.Zero) != 0)
+                        IntPtr.Zero, 0, 0,
+                        IntPtr.Zero, 0, 0,
+                        rod, 0, rod.Length) != 0)
                     continue;
 
-                ulong inb = BitConverter.ToUInt64(rod, 0);
-                ulong outb = BitConverter.ToUInt64(rod, 8);
+                // TCP_ESTATS_DATA_ROD_v0: DataBytesOut @ 0, DataSegsOut @ 8, DataBytesIn @ 16
+                ulong outb = BitConverter.ToUInt64(rod, 0);
+                ulong inb = BitConverter.ToUInt64(rod, 16);
 
                 if (_last.TryGetValue(key, out var prev) && inb >= prev.In && outb >= prev.Out)
                 {
@@ -113,7 +130,11 @@ internal sealed class PollCollector : IDisposable
             if (_last.Count > seen.Count * 2)
             {
                 var gone = _last.Keys.Where(k => !seen.Contains(k)).ToList();
-                foreach (var k in gone) _last.Remove(k);
+                foreach (var k in gone)
+                {
+                    _last.Remove(k);
+                    _enabled.Remove(k);
+                }
             }
         }
         finally

@@ -47,18 +47,22 @@ product, it is not shipped to users, and `release.yml` never touches it.
 ## Constraints (do not break these)
 
 - Never modify the release pipeline (`release.yml`) unless the task is
-  explicitly about releases; releases are only ever cut by pushing a `v*` tag.
-- Never commit runtime data: `*.db`, `service.log`, `ui-prefs.txt`, local
-  tools, screenshots outside `assets/`.
+  explicitly about releases; releases are only ever cut by pushing a `v*` tag
+  (never on plain `main` pushes).
+- Never commit runtime data: `*.db`, `service.log`, `ui-prefs.txt`, `api-token`,
+  local tools, screenshots outside `assets/`.
 - Windows-only code paths: the collector uses ETW (`NetworkTCPIP`), the UI
-  targets Windows (tray icon, scheduled-task autostart, single-instance guard
-  on `127.0.0.1:8913`). Cross-platform rewrites are out of scope.
-- Keep REST API changes backward-compatible — the egui UI and the web replica
-  both consume `/api/traffic`, `/api/apps`, `/api/hosts`, `/api/status`.
-- Graph rendering must preserve the established behavior: 3-pass box
-  smoothing (radius `n/20`, clamp 2..400), Catmull-Rom rounding, peak
-  normalization to the raw bucket peak, honest raw-peak y-scale (see
-  `packetly-ui/src/main.rs` and `web/app.js`).
+  targets Windows (tray icon, scheduled-task autostart, Windows Named Mutex
+  single-instance guard `Local\PacketlyUI_SingleInstance_v1`). Cross-platform
+  rewrites are out of scope.
+- Keep REST API changes backward-compatible — the collector serves `/api/*`
+  on `127.0.0.1:8912` with Origin checking and a per-install bearer token
+  in `%LOCALAPPDATA%\Packetly\api-token` (while `/api/status` remains readable
+  for health checks).
+- Graph rendering must preserve the established behavior: display-bucket
+  rebinning (`<= 360` bins via `rebin_factor`), 3-pass box smoothing,
+  Catmull-Rom rounding, peak normalization to the raw display-bucket peak,
+  and honest raw-peak y-scale (see `packetly-ui/src/main.rs` and `web/app.js`).
 
 ## Update flow
 

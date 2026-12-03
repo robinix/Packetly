@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Windows.Forms;
+using Packetly.Interop;
 
 namespace Packetly.Core;
 
@@ -16,6 +17,8 @@ internal sealed class TrayController : IDisposable
     private readonly Action _exit;
     private readonly Func<string> _togglePause;
     private volatile bool _disposeRequested;
+    private long _lastOpenTick;
+    private int _pauseBusy;
 
     public TrayController(Action openDashboard, Action exit, Func<string> togglePause)
     {
@@ -28,35 +31,77 @@ internal sealed class TrayController : IDisposable
         _started.Task.Wait(5000);
     }
 
+    private void DebouncedOpen()
+    {
+        long now = Environment.TickCount64;
+        long prev = Interlocked.Read(ref _lastOpenTick);
+        if (now - prev < 500) return;
+        if (Interlocked.CompareExchange(ref _lastOpenTick, now, prev) == prev)
+            _openDashboard();
+    }
+
     private void Run()
     {
-        using var icon = new NotifyIcon
+        try
         {
-            Icon = MakeIcon(),
-            Text = "Packetly — network monitor",
-            Visible = true,
-        };
+            using var appIcon = MakeIcon();
+            using var icon = new NotifyIcon
+            {
+                Icon = appIcon,
+                Text = "Packetly — network monitor",
+                Visible = true,
+            };
 
-        var pauseItem = new ToolStripMenuItem("Pause collection");
-        pauseItem.Click += (_, _) => pauseItem.Text = _togglePause();
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Open dashboard", null, (_, _) => _openDashboard());
-        menu.Items.Add(pauseItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit", null, (_, _) => _exit());
-        icon.ContextMenuStrip = menu;
-        icon.DoubleClick += (_, _) => _openDashboard();
-        icon.MouseClick += (_, e) =>
+            using var menu = new ContextMenuStrip();
+            var pauseItem = new ToolStripMenuItem("Pause collection");
+            pauseItem.Click += (_, _) =>
+            {
+                if (Interlocked.Exchange(ref _pauseBusy, 1) == 1) return;
+                pauseItem.Enabled = false;
+                _ = Task.Run(() =>
+                {
+                    string label = "Pause collection";
+                    try { label = _togglePause(); }
+                    catch { }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _pauseBusy, 0);
+                        try
+                        {
+                            if (!menu.IsDisposed && menu.IsHandleCreated)
+                            {
+                                menu.BeginInvoke(() =>
+                                {
+                                    pauseItem.Text = label;
+                                    pauseItem.Enabled = true;
+                                });
+                            }
+                        }
+                        catch { }
+                    }
+                });
+            };
+            menu.Items.Add("Open dashboard", null, (_, _) => DebouncedOpen());
+            menu.Items.Add(pauseItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Exit", null, (_, _) => _exit());
+            icon.ContextMenuStrip = menu;
+            icon.MouseClick += (_, e) =>
+            {
+                if (e.Button == MouseButtons.Left) DebouncedOpen();
+            };
+
+            _started.TrySetResult(true);
+            Application.Run(); // message loop for the notify icon
+
+            if (_disposeRequested)
+            {
+                icon.Visible = false;
+            }
+        }
+        catch
         {
-            if (e.Button == MouseButtons.Left) _openDashboard();
-        };
-
-        _started.TrySetResult(true);
-        Application.Run(); // message loop for the notify icon
-
-        if (_disposeRequested)
-        {
-            icon.Visible = false;
+            _started.TrySetResult(false);
         }
     }
 
@@ -67,7 +112,16 @@ internal sealed class TrayController : IDisposable
         {
             AppMark.Draw(g, 64);
         }
-        return Icon.FromHandle(bmp.GetHicon());
+        IntPtr hIcon = bmp.GetHicon();
+        try
+        {
+            using var tmp = Icon.FromHandle(hIcon);
+            return (Icon)tmp.Clone();
+        }
+        finally
+        {
+            NativeMethods.DestroyIcon(hIcon);
+        }
     }
 
     public void Dispose()

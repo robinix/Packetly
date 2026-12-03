@@ -7,10 +7,10 @@ namespace Packetly.Interop;
 internal static class NativeMethods
 {
     public const int AF_INET = 2;
-    public const int TCP_TABLE_OWNER_PID_ALL = 4;
+    public const int TCP_TABLE_OWNER_PID_ALL = 5;
     public const uint TCP_STATE_ESTABLISHED = 5;
     public const int TCP_ESTATS_DATA_STATS = 1; // TcpConnectionEstatsData
-    public const int TCP_ESTATS_DATA_ROD_V0_SIZE = 16; // DataBytesIn + DataBytesOut
+    public const int TCP_ESTATS_DATA_ROD_V0_SIZE = 88;
     public const uint ERROR_INSUFFICIENT_BUFFER = 122;
     public const uint TH32CS_SNAPPROCESS = 0x2;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -41,11 +41,19 @@ internal static class NativeMethods
         IntPtr pTcpTable, ref int dwOutBufLen, bool order, int family, int tableClass, int reserved);
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
+    public static extern uint SetPerTcpConnectionEStats(
+        ref MIB_TCPROW row, int estatsType,
+        byte[] rw, int rwVersion, int rwSize, int offset);
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
     public static extern uint GetPerTcpConnectionEStats(
         ref MIB_TCPROW row, int estatsType,
         IntPtr rw, int rwVersion, int rwSize,
-        byte[] rod, int rodVersion, int rodSize,
-        IntPtr rsSize, IntPtr rcSize);
+        IntPtr ros, int rosVersion, int rosSize,
+        byte[] rod, int rodVersion, int rodSize);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool DestroyIcon(IntPtr hIcon);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct PROCESSENTRY32W

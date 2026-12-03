@@ -23,8 +23,14 @@ public static class Periods
 
     private static long StartUtc(DateTimeOffset? atUtc, Func<DateTimeOffset, DateTimeOffset> floor)
     {
-        var local = TimeZoneInfo.ConvertTime(atUtc ?? DateTimeOffset.UtcNow, TimeZoneInfo.Local);
-        return floor(local).ToUnixTimeSeconds();
+        var tz = TimeZoneInfo.Local;
+        var local = TimeZoneInfo.ConvertTime(atUtc ?? DateTimeOffset.UtcNow, tz);
+        var boundaryLocal = floor(local).DateTime;
+        var dtUnspecified = DateTime.SpecifyKind(boundaryLocal, DateTimeKind.Unspecified);
+        if (tz.IsInvalidTime(dtUnspecified))
+            dtUnspecified = dtUnspecified.AddHours(1);
+        var dto = new DateTimeOffset(dtUnspecified, tz.GetUtcOffset(dtUnspecified));
+        return dto.ToUnixTimeSeconds();
     }
 }
 
@@ -54,26 +60,31 @@ internal sealed class AlertEngine
 
     private void CheckQuotas(long nowUtc)
     {
-        foreach (var (appId, period, limit) in _db.GetQuotas())
-        {
-            var start = Periods.StartUtc(period);
-            if (limit <= 0) continue;
+        var quotas = _db.GetQuotas();
+        if (quotas.Count == 0) return;
 
-            long used;
-            if (appId == null)
+        var usageCache = new Dictionary<string, (long Start, Dictionary<int, long> Usage, long Total)>(StringComparer.Ordinal);
+        foreach (var (appId, period, limit) in quotas)
+        {
+            if (limit <= 0) continue;
+            if (!usageCache.TryGetValue(period, out var entry))
             {
-                used = 0;
-                foreach (var v in _db.UsageByAppSince(start).Values) used += v;
+                var start = Periods.StartUtc(period);
+                var usage = _db.UsageByAppSince(start);
+                long total = 0;
+                foreach (var v in usage.Values) total += v;
+                entry = (start, usage, total);
+                usageCache[period] = entry;
             }
-            else
-            {
-                _db.UsageByAppSince(start).TryGetValue((int)appId, out used);
-            }
+
+            long used = appId == null
+                ? entry.Total
+                : entry.Usage.TryGetValue((int)appId, out var u) ? u : 0;
 
             foreach (var (ratio, type) in Thresholds)
             {
                 if (used < ratio * limit) continue;
-                if (_db.EventExistsSince(type, appId, start)) continue;
+                if (_db.EventExistsSince(type, appId, entry.Start, period)) continue;
                 var data = JsonSerializer.Serialize(new { period, threshold = (int)(ratio * 100), used, limit });
                 _db.AddEvent(nowUtc, type, appId, data);
             }
@@ -190,8 +201,8 @@ internal sealed class AlertEngine
             try
             {
                 var vi = FileVersionInfo.GetVersionInfo(path);
-                ver = CleanMeta(vi.ProductVersion) ?? CleanMeta(vi.FileVersion);
-                pub = CleanMeta(vi.CompanyName);
+                ver = CleanVersion(vi.ProductVersion) ?? CleanVersion(vi.FileVersion);
+                pub = CleanPublisher(vi.CompanyName);
             }
             catch { /* unreadable version resource */ }
             return (ver, pub, size, mtime);
@@ -202,13 +213,20 @@ internal sealed class AlertEngine
         }
     }
 
-    private static string? CleanMeta(string? raw)
+    internal static string? CleanVersion(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         var s = raw.Trim();
         // Strip trailing commit hashes or whitespace noise sometimes appended to ProductVersion
         var sp = s.IndexOf(' ');
         if (sp > 0) s = s[..sp].Trim();
+        return s.Length > 0 ? s : null;
+    }
+
+    internal static string? CleanPublisher(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim();
         return s.Length > 0 ? s : null;
     }
 }

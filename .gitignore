@@ -1,6 +1,8 @@
 # build outputs
 packetly/src/Packetly/bin/
 packetly/src/Packetly/obj/
+packetly/tests/*/bin/
+packetly/tests/*/obj/
 packetly-ui/target/
 
 # runtime data (stays on the machine, never published)

@@ -25,7 +25,7 @@ internal sealed class AppServices
     public Db Db { get; }
     public TrafficWriter Writer { get; }
     public ProcessTracker Tracker { get; }
-    public string CollectorMode { get; }
+    public string CollectorMode { get; set; }
     public bool Elevated { get; }
     public string DbPath { get; }
     public AlertEngine Alerts { get; }
@@ -54,7 +54,7 @@ internal static class AppApi
             return new
             {
                 app = "packetly",
-                version = "1.8.4",
+                version = "1.8.5",
                 now,
                 startedAt = svc.StartedAt,
                 uptimeSeconds = now - svc.StartedAt,
@@ -90,7 +90,7 @@ internal static class AppApi
         {
             var now = Now();
             var r = ResolveRange(range, from, to, now, app_id);
-            if (r == null) return Results.BadRequest(new { error = "range must be 5m|3h|24h|30d|unlimited|custom (custom requires from)" });
+            if (r == null) return Results.BadRequest(new { error = "range must be 5m|3h|24h|7d|30d|unlimited|custom (custom requires from)" });
 
             var (f, t, table, bucket, _) = r.Value;
             group ??= "apps";
@@ -110,7 +110,7 @@ internal static class AppApi
                 {
                     var typeId = pr.Proto switch
                     {
-                        6 => pr.Port switch { 443 => 0, 80 => 1, 22 => 2, 3389 => 3, _ => 4 },
+                        6 => pr.Port switch { 443 => 0, 80 => 1, 22 => 2, 3389 => 3, 53 or 853 => 5, _ => 4 },
                         17 => pr.Port switch { 53 => 5, 123 => 6, 443 => 7, 1900 => 8, 5353 => 9, _ => 10 },
                         _ => 11,
                     };
@@ -135,7 +135,7 @@ internal static class AppApi
                 var rows = new List<object[]>();
                 foreach (var rr in regionRows)
                 {
-                    var key = string.IsNullOrEmpty(rr.Region) ? "??" : rr.Region;
+                    var key = (string.IsNullOrEmpty(rr.Region) || rr.Region == "--") ? "??" : rr.Region;
                     if (!ids.TryGetValue(key, out var id))
                     {
                         id = ids.Count;
@@ -222,18 +222,9 @@ internal static class AppApi
                 from = f,
                 to = t,
                 tier = table,
-                hosts = rows.Select(h => new { ip = HexToIp(h.Ip), hostname = h.Hostname, region = h.Region, inBytes = h.In, outBytes = h.Out }),
+                hosts = rows.Select(h => new { ip = HexToIp(h.Ip), hostname = h.Hostname, region = NormalizeRegion(h.Region), inBytes = h.In, outBytes = h.Out }),
             });
         });
-
-        static string TierFor(long f, long t)
-        {
-            var span = Math.Max(1, t - f);
-            return span <= 3L * 3600 ? "traffic_1s"
-                 : span <= 62L * 86400 ? "traffic_60s"
-                 : span <= 400L * 86400 ? "traffic_3600s"
-                 : "traffic_86400s";
-        }
 
         // ---- app detail (click an app anywhere) ----
 
@@ -242,7 +233,7 @@ internal static class AppApi
             var app = svc.Db.GetAppById(app_id);
             if (app == null) return Results.NotFound(new { error = "unknown app" });
             var (name, path, dbPublisher) = app.Value;
-            var tier = TierFor(from, to);
+            var (tier, _) = SelectTier(from, to, Now());
 
             string? version = null, publisher = dbPublisher;
             try
@@ -258,7 +249,7 @@ internal static class AppApi
 
             var (inB, outB) = svc.Db.AppBytesBetween(tier, app_id, from, to);
             var hosts = svc.Db.AppHostsBetween(tier, app_id, from, to, 100)
-                .Select(h => new { ip = HexToIp(h.Ip), hostname = h.Hostname, region = h.Region, inBytes = h.In, outBytes = h.Out });
+                .Select(h => new { ip = HexToIp(h.Ip), hostname = h.Hostname, region = NormalizeRegion(h.Region), inBytes = h.In, outBytes = h.Out });
             var appAlerts = svc.Db.GetEventsForApp(app_id, 30)
                 .Select(e => new { id = e.Id, ts = e.Ts, type = e.Type, appId = e.AppId, appName = e.AppName, data = e.Data });
             return Results.Json(new
@@ -280,7 +271,7 @@ internal static class AppApi
 
         app.MapGet("/api/applist", (long from, long to, int? limit) =>
         {
-            var tier = TierFor(from, to);
+            var (tier, _) = SelectTier(from, to, Now());
             var rows = svc.Db.AppsHostsBetween(tier, from, to, Math.Clamp(limit ?? 100, 1, 500));
             var (totalIn, totalOut) = svc.Db.TotalBytesBetween(tier, from, to);
             return Results.Json(new
@@ -309,7 +300,7 @@ internal static class AppApi
                 // arbitrary window (5m/3h/24h/7d/30d/all/custom from the UI)
                 start = from.Value;
                 p = "range";
-                var tier = start == 0 ? "traffic_86400s" : TierFor(start, end);
+                var tier = start == 0 ? "traffic_86400s" : SelectTier(start, end, now).Table;
                 usage = svc.Db.UsageSplitByApp(tier, start, end);
             }
             else
@@ -347,14 +338,18 @@ internal static class AppApi
         {
             var names = svc.Db.AppNames();
             var now = Now();
-            var usageByApp = svc.Db.UsageByAppSince(0);
+            var usageByPeriod = new Dictionary<string, (long Start, Dictionary<int, long> Usage)>(StringComparer.Ordinal);
             var quotas = svc.Db.GetQuotas().Select(q =>
             {
-                var start = Periods.StartUtc(q.Period);
-                var usage = svc.Db.UsageByAppSince(start);
+                if (!usageByPeriod.TryGetValue(q.Period, out var entry))
+                {
+                    var start = Periods.StartUtc(q.Period);
+                    entry = (start, svc.Db.UsageByAppSince(start));
+                    usageByPeriod[q.Period] = entry;
+                }
                 var used = q.AppId == null
-                    ? usage.Values.Sum()
-                    : usage.TryGetValue((int)q.AppId, out var u) ? u : 0;
+                    ? entry.Usage.Values.Sum()
+                    : entry.Usage.TryGetValue((int)q.AppId, out var u) ? u : 0;
                 return new
                 {
                     appId = q.AppId,
@@ -363,9 +358,9 @@ internal static class AppApi
                     limitBytes = q.LimitBytes,
                     usedBytes = used,
                     ratio = q.LimitBytes > 0 ? (double)used / q.LimitBytes : 0,
-                    periodStart = start,
+                    periodStart = entry.Start,
                 };
-            });
+            }).ToList();
             return Results.Json(new { now, quotas });
         });
 
@@ -464,6 +459,23 @@ internal static class AppApi
         return fallback;
     }
 
+    private static string? NormalizeRegion(string? region)
+        => string.IsNullOrEmpty(region) || region == "--" ? null : region;
+
+    internal static (string Table, long Bucket) SelectTier(long f, long t, long now)
+    {
+        if (f > t) (f, t) = (t, f);
+        var span = Math.Max(1, t - f);
+        var age = Math.Max(0, now - f);
+        if (span <= 3L * 3600 && age <= 47L * 3600)
+            return ("traffic_1s", 1);
+        if (span <= 3L * 86400 && age <= 61L * 86400)
+            return ("traffic_60s", 60);
+        if (span <= 90L * 86400 && age <= 399L * 86400)
+            return ("traffic_3600s", 3600);
+        return ("traffic_86400s", 86400);
+    }
+
     private static (long From, long To, string Table, long Bucket, bool UseRing)? ResolveRange(string? range, long? from, long? to, long now, int? appId)
     {
         var t = ParseTime(to == null ? null : to.ToString(), now);
@@ -478,25 +490,19 @@ internal static class AppApi
                 // 1s data (n=10800) got crushed by smoothing and scaled by its
                 // own raw burst peak -> flat line. 60s buckets (n=181) keep
                 // distinct hills like the reference; 1s stays for 5m.
-                return (now - 3L * 3600, t, "traffic_60s", 60, false);
+                return (Math.Min(now - 3L * 3600, t), t, "traffic_60s", 60, false);
             case "24h":
-                return (now - 86400, t, "traffic_60s", 60, false);
+                return (Math.Min(now - 86400, t), t, "traffic_60s", 60, false);
             case "7d":
-                return (now - 7L * 86400, t, "traffic_60s", 60, false);
+                return (Math.Min(now - 7L * 86400, t), t, "traffic_60s", 60, false);
             case "30d":
-                return (now - 30L * 86400, t, "traffic_3600s", 3600, false);
+                return (Math.Min(now - 30L * 86400, t), t, "traffic_3600s", 3600, false);
             case "unlimited":
                 return (0, t, "traffic_86400s", 86400, false);
             case "custom" when from != null:
                 f = ParseTime(from.ToString(), 0);
-                var span = Math.Max(1, t - f);
-                var (table, bucket) = span switch
-                {
-                    <= 3L * 3600 => ("traffic_1s", 1),
-                    <= 3L * 86400 => ("traffic_60s", 60),
-                    <= 90L * 86400 => ("traffic_3600s", 3600),
-                    _ => ("traffic_86400s", 86400),
-                };
+                if (f > t) (f, t) = (t, f);
+                var (table, bucket) = SelectTier(f, t, now);
                 return (f, t, table, bucket, false);
             default:
                 return null;
