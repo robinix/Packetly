@@ -43,7 +43,14 @@ internal sealed class SetQuotaBody
 
 internal sealed class SettingsBody
 {
-    public bool Geoip { get; set; }
+    public bool? Geoip { get; set; }
+    public bool? Notifications { get; set; }
+}
+
+internal sealed class MuteAppBody
+{
+    public long AppId { get; set; }
+    public bool Muted { get; set; }
 }
 
 internal static class AppApi
@@ -57,7 +64,7 @@ internal static class AppApi
             return new
             {
                 app = "packetly",
-                version = "1.9.0",
+                version = "1.10.0",
                 now,
                 startedAt = svc.StartedAt,
                 uptimeSeconds = now - svc.StartedAt,
@@ -158,11 +165,37 @@ internal static class AppApi
             if (group == "lan")
             {
                 var totals = svc.Db.LanWanTotals(table, f, t);
+                var nowSec = Now();
+                var (livePts, _) = svc.Writer.LiveSnapshot(3);
+                long liveInBps = 0, liveOutBps = 0;
+                foreach (var pt in livePts)
+                {
+                    if (pt.Ts == nowSec - 1)
+                    {
+                        liveInBps = pt.In;
+                        liveOutBps = pt.Out;
+                        break;
+                    }
+                }
+                if (liveInBps == 0 && liveOutBps == 0)
+                {
+                    foreach (var pt in livePts)
+                    {
+                        if (pt.Ts == nowSec)
+                        {
+                            liveInBps = pt.In;
+                            liveOutBps = pt.Out;
+                            break;
+                        }
+                    }
+                }
                 return Results.Json(new
                 {
                     range = range ?? "5m", tier = table, bucketSeconds = bucket, from = f, to = t,
                     lanIn = totals.LanIn, lanOut = totals.LanOut,
                     wanIn = totals.WanIn, wanOut = totals.WanOut,
+                    liveInBps,
+                    liveOutBps,
                 });
             }
 
@@ -441,6 +474,22 @@ internal static class AppApi
             return Results.File(png, "image/png");
         });
 
+        app.MapGet("/api/alerts/muted", () => Results.Json(new
+        {
+            mutedAppIds = svc.Db.GetMutedAppIds().OrderBy(x => x).ToArray(),
+        }));
+
+        app.MapPost("/api/alerts/mute", (MuteAppBody b) =>
+        {
+            if (b.AppId <= 0) return Results.BadRequest(new { error = "appId must be positive" });
+            svc.Db.SetAppMuted(b.AppId, b.Muted, Now());
+            return Results.Json(new
+            {
+                ok = true,
+                mutedAppIds = svc.Db.GetMutedAppIds().OrderBy(x => x).ToArray(),
+            });
+        });
+
         app.MapGet("/api/settings", () =>
         {
             var (dbBytes, walBytes, shmBytes) = svc.Db.StorageSizes();
@@ -448,6 +497,7 @@ internal static class AppApi
             return Results.Json(new
             {
                 geoip = svc.Db.GetMetaLong("geoip_enabled", 0) == 1,
+                notifications = svc.Db.GetMetaLong("notify_enabled", 0) == 1,
                 geoipMmdbLoaded = mmdbLoaded,
                 geoipMmdbPath = mmdbPath,
                 geoipMmdbType = mmdbType,
@@ -464,7 +514,10 @@ internal static class AppApi
 
         app.MapPost("/api/settings", (SettingsBody b) =>
         {
-            svc.Db.SetMetaLong("geoip_enabled", b.Geoip ? 1 : 0);
+            if (b.Geoip.HasValue)
+                svc.Db.SetMetaLong("geoip_enabled", b.Geoip.Value ? 1 : 0);
+            if (b.Notifications.HasValue)
+                svc.Db.SetMetaLong("notify_enabled", b.Notifications.Value ? 1 : 0);
             return Results.Json(new { ok = true });
         });
 

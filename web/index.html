@@ -60,27 +60,46 @@
     </div>
 
     <div class="bottom">
-      <canvas id="ring" width="84" height="84"></canvas>
-      <div class="rates">
-        <div class="rate">
-          <span class="rate-label down-c">down <b id="stat-down">—</b></span>
-          <span class="rate-sub" id="stat-down-rate">—</span>
+      <div class="bottom-top">
+        <div class="io-cluster">
+          <div class="rate right">
+            <b id="stat-down">—</b>
+            <span class="rate-sub" id="stat-down-rate">0 B/s</span>
+          </div>
+          <span class="io-arrow down-c">↓</span>
+          <div class="arc-wrap" title="Alerts overview">
+            <canvas id="ring" width="84" height="54"></canvas>
+            <div class="arc-center">
+              <span class="arc-bell">🔔</span>
+              <b id="stat-total">—</b>
+            </div>
+          </div>
+          <span class="io-arrow up-c">↑</span>
+          <div class="rate left">
+            <b id="stat-up">—</b>
+            <span class="rate-sub" id="stat-up-rate">0 B/s</span>
+          </div>
         </div>
-        <div class="rate">
-          <span class="rate-label up-c">up <b id="stat-up">—</b></span>
-          <span class="rate-sub" id="stat-up-rate">—</span>
+        <div class="io-divider"></div>
+        <div class="wanlan">
+          <div class="wl">
+            <span class="wl-label">WAN</span><b id="stat-wan">—</b>
+            <div class="wl-bar"><div class="wl-fill-in" id="bar-wan-in"></div><div class="wl-fill-out" id="bar-wan-out"></div></div>
+          </div>
+          <div class="wl">
+            <span class="wl-label">LAN</span><b id="stat-lan">—</b>
+            <div class="wl-bar"><div class="wl-fill-in" id="bar-lan-in"></div><div class="wl-fill-out" id="bar-lan-out"></div></div>
+          </div>
         </div>
       </div>
-      <div class="wanlan">
-        <div class="wl">
-          <span class="wl-label">WAN</span><b id="stat-wan">—</b>
-          <div class="wl-bar"><div class="wl-fill wan" id="bar-wan"></div></div>
-        </div>
-        <div class="wl">
-          <span class="wl-label">LAN</span><b id="stat-lan">—</b>
-          <div class="wl-bar"><div class="wl-fill lan" id="bar-lan"></div></div>
-        </div>
+      <div class="mini-scrubber">
         <div class="mini-holder"><canvas id="mini-chart"></canvas></div>
+        <div class="scrub-rail" id="scrub-rail">
+          <div class="scrub-track"></div>
+          <div class="scrub-span" id="scrub-span"></div>
+          <div class="scrub-thumb left" id="scrub-lo"></div>
+          <div class="scrub-thumb right" id="scrub-hi"></div>
+        </div>
       </div>
     </div>
 

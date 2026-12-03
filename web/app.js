@@ -344,31 +344,33 @@
   function drawRing(down, up) {
     const canvas = $('ring');
     const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== Math.round(84 * dpr)) {
+    if (canvas.width !== Math.round(84 * dpr) || canvas.height !== Math.round(54 * dpr)) {
       canvas.width = Math.round(84 * dpr);
-      canvas.height = Math.round(84 * dpr);
+      canvas.height = Math.round(54 * dpr);
     }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, 84, 84);
-    const cx = 42, cy = 42, r = 32, lw = 9;
+    ctx.clearRect(0, 0, 84, 54);
+    const cx = 42, cy = 46, r = 30, lw = 4.5;
     ctx.lineWidth = lw;
     ctx.lineCap = 'round';
-    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.stroke();
-    const tot = down + up || 1;
-    const sweep = Math.PI * 2 * 0.82;
-    const start = Math.PI * 0.5 + (Math.PI * 2 - sweep) / 2;
-    const downShare = Math.max(0.06, Math.min(0.94, down / tot));
+    const tot = down + up;
+    if (tot <= 0) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, Math.PI, Math.PI * 2);
+      ctx.stroke();
+      return;
+    }
+    const downShare = Math.max(0.02, Math.min(0.98, down / tot));
+    const mid = Math.PI + Math.PI * downShare;
     ctx.strokeStyle = css(DOWN);
     ctx.beginPath();
-    ctx.arc(cx, cy, r, start, start + sweep * downShare);
+    ctx.arc(cx, cy, r, Math.PI, mid);
     ctx.stroke();
     ctx.strokeStyle = css(UP);
     ctx.beginPath();
-    ctx.arc(cx, cy, r, start + sweep * downShare + 0.03, start + sweep);
+    ctx.arc(cx, cy, r, mid, Math.PI * 2);
     ctx.stroke();
   }
 
@@ -572,14 +574,23 @@
     drawRing(d.totalDown, d.totalUp);
     $('stat-down').textContent = fmtB(d.totalDown);
     $('stat-up').textContent = fmtB(d.totalUp);
-    const spanSecs = Math.max(1, x1 - x0);
-    $('stat-down-rate').textContent = fmtB(d.totalDown / spanSecs) + '/s';
-    $('stat-up-rate').textContent = fmtB(d.totalUp / spanSecs) + '/s';
+    $('stat-total').textContent = fmtB(d.totalDown + d.totalUp);
+    const lastIdx = d.down.length > 1 ? d.down.length - 2 : 0;
+    const liveDownBps = state.range === '5m' ? (d.down[lastIdx] || 0) : 0;
+    const liveUpBps = state.range === '5m' ? (d.up[lastIdx] || 0) : 0;
+    $('stat-down-rate').textContent = fmtB(liveDownBps) + '/s';
+    $('stat-up-rate').textContent = fmtB(liveUpBps) + '/s';
     $('stat-wan').textContent = fmtB(d.wan);
     $('stat-lan').textContent = fmtB(d.lan);
-    const wl = d.wan + d.lan || 1;
-    $('bar-wan').style.width = ((d.wan / wl) * 100).toFixed(1) + '%';
-    $('bar-lan').style.width = Math.max(1.5, (d.lan / wl) * 100).toFixed(1) + '%';
+    const totIO = (d.totalDown + d.totalUp) || 1;
+    const inRatio = d.totalDown / totIO;
+    const maxWl = Math.max(d.wan, d.lan, 1);
+    const wanPct = (d.wan / maxWl) * 100;
+    const lanPct = d.lan > 0 ? Math.max(1.2, (d.lan / maxWl) * 100) : 0;
+    $('bar-wan-in').style.width = (wanPct * inRatio).toFixed(1) + '%';
+    $('bar-wan-out').style.width = (wanPct * (1 - inRatio)).toFixed(1) + '%';
+    $('bar-lan-in').style.width = (lanPct * inRatio).toFixed(1) + '%';
+    $('bar-lan-out').style.width = (lanPct * (1 - inRatio)).toFixed(1) + '%';
 
     if (updateLists !== false) renderLists(d);
     scheduleFrame();

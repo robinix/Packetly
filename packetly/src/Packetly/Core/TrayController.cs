@@ -17,6 +17,8 @@ internal sealed class TrayController : IDisposable
     private readonly Action _exit;
     private readonly Func<string> _togglePause;
     private volatile bool _disposeRequested;
+    private volatile NotifyIcon? _notifyIcon;
+    private volatile Control? _invoker;
     private long _lastOpenTick;
     private int _pauseBusy;
 
@@ -40,10 +42,31 @@ internal sealed class TrayController : IDisposable
             _openDashboard();
     }
 
+    public void ShowNotification(string title, string text, ToolTipIcon iconKind = ToolTipIcon.Info)
+    {
+        if (_disposeRequested) return;
+        var inv = _invoker;
+        var ni = _notifyIcon;
+        if (inv == null || ni == null || inv.IsDisposed || !inv.IsHandleCreated) return;
+        try
+        {
+            inv.BeginInvoke(() =>
+            {
+                if (_disposeRequested) return;
+                try { ni.ShowBalloonTip(4000, title, text, iconKind); } catch { }
+            });
+        }
+        catch { }
+    }
+
     private void Run()
     {
         try
         {
+            using var invoker = new Control();
+            _ = invoker.Handle;
+            _invoker = invoker;
+
             using var appIcon = MakeIcon();
             using var icon = new NotifyIcon
             {
@@ -51,6 +74,7 @@ internal sealed class TrayController : IDisposable
                 Text = "Packetly — network monitor",
                 Visible = true,
             };
+            _notifyIcon = icon;
 
             using var menu = new ContextMenuStrip();
             var pauseItem = new ToolStripMenuItem("Pause collection");
@@ -102,6 +126,11 @@ internal sealed class TrayController : IDisposable
         catch
         {
             _started.TrySetResult(false);
+        }
+        finally
+        {
+            _notifyIcon = null;
+            _invoker = null;
         }
     }
 

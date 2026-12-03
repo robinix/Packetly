@@ -136,6 +136,8 @@ internal sealed class Db : IDisposable
             CREATE INDEX IF NOT EXISTS idx_events_app_ts ON events(app_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_events_type_app_ts ON events(type, app_id, ts);
 
+            CREATE TABLE IF NOT EXISTS muted_apps(app_id INTEGER PRIMARY KEY, muted_at INTEGER NOT NULL);
+
             CREATE INDEX IF NOT EXISTS idx_hosts_unresolved ON hosts(last_seen DESC) WHERE hostname IS NULL;
             CREATE INDEX IF NOT EXISTS idx_hosts_nogeo ON hosts(last_seen DESC) WHERE region IS NULL;
             """);
@@ -1179,6 +1181,38 @@ internal sealed class Db : IDisposable
             cmd.Parameters.AddWithValue("$t", beforeTs);
             cmd.Parameters.AddWithValue("$keep", Math.Max(0, keepAtLeast));
             return cmd.ExecuteNonQuery();
+        }
+    }
+
+    public HashSet<long> GetMutedAppIds() => WithReader(conn =>
+    {
+        var set = new HashSet<long>();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT app_id FROM muted_apps";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) set.Add(r.GetInt64(0));
+        return set;
+    });
+
+    public bool IsAppMuted(long appId) => WithReader(conn =>
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM muted_apps WHERE app_id = $id LIMIT 1";
+        cmd.Parameters.AddWithValue("$id", appId);
+        return cmd.ExecuteScalar() != null;
+    });
+
+    public void SetAppMuted(long appId, bool muted, long now)
+    {
+        lock (_gate)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = muted
+                ? "INSERT OR REPLACE INTO muted_apps (app_id, muted_at) VALUES ($id, $t)"
+                : "DELETE FROM muted_apps WHERE app_id = $id";
+            cmd.Parameters.AddWithValue("$id", appId);
+            if (muted) cmd.Parameters.AddWithValue("$t", now);
+            cmd.ExecuteNonQuery();
         }
     }
 

@@ -271,6 +271,42 @@ Check("Db WAL reader pool handles concurrent reads/writes and Compact", () =>
     });
 });
 
+Check("Db muted apps and AlertEngine mute/notification gating work cleanly", () =>
+{
+    WithTempDb(db =>
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        int mutedApp = db.FindOrInsertApp(@"C:\Test\noisy.exe", "noisy.exe", now);
+        int activeApp = db.FindOrInsertApp(@"C:\Test\active.exe", "active.exe", now);
+        db.SetQuota(mutedApp, "daily", 100);
+        db.SetQuota(activeApp, "daily", 100);
+
+        var host = IPAddress.Parse("1.1.1.1").GetAddressBytes();
+        db.InsertBuckets("traffic_1s", now - 2, new[]
+        {
+            (mutedApp, host, 443, 6, 500L, 50L),
+            (activeApp, host, 443, 6, 500L, 50L),
+        });
+
+        db.SetAppMuted(mutedApp, true, now);
+        AssertTrue(db.IsAppMuted(mutedApp), "mutedApp should be muted");
+        AssertTrue(!db.IsAppMuted(activeApp), "activeApp should not be muted");
+        AssertTrue(db.GetMutedAppIds().Contains(mutedApp), "GetMutedAppIds includes mutedApp");
+
+        var notifications = new List<(string Title, string Body)>();
+        db.SetMetaLong("notify_enabled", 1);
+        var engine = new AlertEngine(db, (t, b) => notifications.Add((t, b)));
+        engine.RunCycle(now);
+
+        AssertTrue(!db.EventExistsSince(Db.EvQuota75, mutedApp, now - 60, "daily"), "muted app quota alert must be suppressed");
+        AssertTrue(db.EventExistsSince(Db.EvQuota75, activeApp, now - 60, "daily"), "unmuted app quota alert must fire");
+        AssertEqual(notifications.Count, 1, "rate-limited notification count");
+
+        db.SetAppMuted(mutedApp, false, now + 1);
+        AssertTrue(!db.IsAppMuted(mutedApp), "unmuting clears muted state");
+    });
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

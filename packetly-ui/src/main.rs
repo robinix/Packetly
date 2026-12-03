@@ -443,6 +443,8 @@ struct LanWan {
     lan_out: f64,
     wan_in: f64,
     wan_out: f64,
+    live_in_bps: f64,
+    live_out_bps: f64,
 }
 
 #[derive(Clone)]
@@ -707,6 +709,7 @@ struct UiFlags {
     startup_loading: bool,
     geoip_state: Option<bool>,
     geoip_loading: bool,
+    notifications_state: Option<bool>,
     mmdb_loaded: bool,
     mmdb_type: Option<String>,
     mmdb_err: Option<String>,
@@ -716,6 +719,163 @@ struct UiFlags {
     compact_pending: bool,
     compact_note: Option<String>,
     quota_err: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ScrubDrag {
+    None,
+    Left,
+    Right,
+    Pan {
+        anchor_frac: f64,
+        orig_lo: f64,
+        orig_hi: f64,
+    },
+}
+
+impl Default for ScrubDrag {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+fn apply_scrub_drag(lo: f64, hi: f64, drag: ScrubDrag, frac: f64) -> (f64, f64) {
+    const MIN_SPAN: f64 = 0.02;
+    let frac = frac.clamp(0.0, 1.0);
+    match drag {
+        ScrubDrag::None => (lo, hi),
+        ScrubDrag::Left => (frac.min((hi - MIN_SPAN).max(0.0)), hi),
+        ScrubDrag::Right => (lo, frac.max((lo + MIN_SPAN).min(1.0))),
+        ScrubDrag::Pan {
+            anchor_frac,
+            orig_lo,
+            orig_hi,
+        } => {
+            let span = (orig_hi - orig_lo).clamp(MIN_SPAN, 1.0);
+            let mut nlo = orig_lo + (frac - anchor_frac);
+            if nlo < 0.0 {
+                nlo = 0.0;
+            }
+            if nlo + span > 1.0 {
+                nlo = (1.0 - span).max(0.0);
+            }
+            (nlo, (nlo + span).min(1.0))
+        }
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn export_traffic_csv(range: &str, apps: &[AppRow], hosts: &[HostRow]) -> String {
+    let mut out = String::from("kind,name,region,in_bytes,out_bytes,total_bytes\n");
+    for a in apps {
+        out.push_str(&format!(
+            "app,{},,{:.0},{:.0},{:.0}\n",
+            csv_escape(&a.name),
+            a.in_bytes,
+            a.out_bytes,
+            a.in_bytes + a.out_bytes
+        ));
+    }
+    for h in hosts {
+        out.push_str(&format!(
+            "host,{},{},{:.0},{:.0},{:.0}\n",
+            csv_escape(&h.label),
+            csv_escape(h.region.as_deref().unwrap_or("")),
+            h.in_bytes,
+            h.out_bytes,
+            h.in_bytes + h.out_bytes
+        ));
+    }
+    let _ = range;
+    out
+}
+
+fn export_traffic_json(range: &str, apps: &[AppRow], hosts: &[HostRow]) -> String {
+    let apps_v: Vec<serde_json::Value> = apps
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "name": a.name,
+                "inBytes": a.in_bytes as i64,
+                "outBytes": a.out_bytes as i64,
+                "totalBytes": (a.in_bytes + a.out_bytes) as i64,
+            })
+        })
+        .collect();
+    let hosts_v: Vec<serde_json::Value> = hosts
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "host": h.label,
+                "region": h.region,
+                "inBytes": h.in_bytes as i64,
+                "outBytes": h.out_bytes as i64,
+                "totalBytes": (h.in_bytes + h.out_bytes) as i64,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "range": range,
+        "apps": apps_v,
+        "hosts": hosts_v,
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+}
+
+fn export_usage_csv(_period: &str, rows: &[UsageAppRow]) -> String {
+    let mut out = String::from("app_id,app_name,in_bytes,out_bytes,total_bytes\n");
+    for r in rows {
+        out.push_str(&format!(
+            "{},{},{:.0},{:.0},{:.0}\n",
+            r.id,
+            csv_escape(&r.name),
+            r.in_bytes,
+            r.out_bytes,
+            r.total_bytes
+        ));
+    }
+    out
+}
+
+fn export_usage_json(period: &str, rows: &[UsageAppRow], total: f64) -> String {
+    let apps_v: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "appId": r.id,
+                "name": r.name,
+                "inBytes": r.in_bytes as i64,
+                "outBytes": r.out_bytes as i64,
+                "totalBytes": r.total_bytes as i64,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "period": period,
+        "totalBytes": total as i64,
+        "apps": apps_v,
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+}
+
+fn write_export_to_downloads(prefix: &str, ext: &str, contents: &str) -> Result<String, String> {
+    let dir = std::env::var("USERPROFILE")
+        .map(|u| std::path::PathBuf::from(u).join("Downloads"))
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let filename = format!("packetly-{}-{}.{}", prefix, ts, ext);
+    let path = dir.join(&filename);
+    std::fs::write(&path, contents).map_err(|e| e.to_string())?;
+    Ok(filename)
 }
 
 #[derive(Clone, Default)]
@@ -745,12 +905,14 @@ struct Snapshot {
     usage_out: f64,
     quotas: Vec<QuotaRow>,
     events: Vec<EventRow>,
+    muted_apps: HashSet<i64>,
     events_seen_id: i64,
     unseen: i64,
     collector: String,
     status_ok: bool,
     error: Option<String>,
     sel: Option<SelData>,
+    scrub_lanwan: Option<LanWan>,
     app_detail: Option<AppDetail>,
     usage_range: (i64, i64),
     app_version: String,
@@ -1619,6 +1781,7 @@ fn set_startup(enable: bool) -> bool {
 #[derive(Clone, Default)]
 struct SettingsSnapshot {
     geoip: bool,
+    notifications: bool,
     mmdb_loaded: bool,
     mmdb_type: Option<String>,
     mmdb_err: Option<String>,
@@ -1630,6 +1793,7 @@ fn apply_settings_snapshot(f: &mut UiFlags, st: Option<SettingsSnapshot>) {
     match st {
         Some(s) => {
             f.geoip_state = Some(s.geoip);
+            f.notifications_state = Some(s.notifications);
             f.mmdb_loaded = s.mmdb_loaded;
             f.mmdb_type = s.mmdb_type;
             f.mmdb_err = s.mmdb_err;
@@ -1638,6 +1802,7 @@ fn apply_settings_snapshot(f: &mut UiFlags, st: Option<SettingsSnapshot>) {
         }
         None => {
             f.geoip_state = None;
+            f.notifications_state = None;
         }
     }
 }
@@ -1646,6 +1811,7 @@ fn fetch_settings_state() -> Option<SettingsSnapshot> {
     let d = fetch_json(&format!("{}/api/settings", API)).ok()?;
     Some(SettingsSnapshot {
         geoip: d["geoip"].as_bool().unwrap_or(false),
+        notifications: d["notifications"].as_bool().unwrap_or(false),
         mmdb_loaded: d["geoipMmdbLoaded"].as_bool().unwrap_or(false),
         mmdb_type: d["geoipMmdbType"].as_str().map(|s| s.to_string()),
         mmdb_err: d["geoipMmdbError"].as_str().map(|s| s.to_string()),
@@ -1656,6 +1822,12 @@ fn fetch_settings_state() -> Option<SettingsSnapshot> {
 
 fn set_geoip_state(enable: bool) -> Option<SettingsSnapshot> {
     let body = serde_json::json!({ "geoip": enable });
+    api_post_json(&format!("{}/api/settings", API), &body).ok()?;
+    fetch_settings_state()
+}
+
+fn set_notifications_state(enable: bool) -> Option<SettingsSnapshot> {
+    let body = serde_json::json!({ "notifications": enable });
     api_post_json(&format!("{}/api/settings", API), &body).ok()?;
     fetch_settings_state()
 }
@@ -1698,6 +1870,9 @@ fn fetch_snapshot(
 ) -> Snapshot {
     let mut snap = prev.cloned().unwrap_or_default();
     snap.error = None;
+    if tick == 0 {
+        snap.scrub_lanwan = None;
+    }
     let q = sel.query();
     let full_meta = !matches!(tab, Tab::Graph) || tick == 0 || tick % 5 == 0 || prev.is_none();
 
@@ -1754,9 +1929,21 @@ fn fetch_snapshot(
             lan_out: d["lanOut"].as_f64().unwrap_or(0.0),
             wan_in: d["wanIn"].as_f64().unwrap_or(0.0),
             wan_out: d["wanOut"].as_f64().unwrap_or(0.0),
+            live_in_bps: d["liveInBps"].as_f64().unwrap_or(0.0),
+            live_out_bps: d["liveOutBps"].as_f64().unwrap_or(0.0),
         };
     } else if let Some(p) = prev {
         snap.lanwan = p.lanwan;
+    }
+
+    if full_meta || matches!(tab, Tab::Alerts) {
+        if let Ok(d) = fetch_json(&format!("{}/api/alerts/muted", API)) {
+            if let Some(arr) = d["mutedAppIds"].as_array() {
+                snap.muted_apps = arr.iter().filter_map(|v| v.as_i64()).collect();
+            }
+        }
+    } else if let Some(p) = prev {
+        snap.muted_apps = p.muted_apps.clone();
     }
 
     if full_meta {
@@ -1780,7 +1967,7 @@ fn fetch_snapshot(
     match tab {
         Tab::Graph => {
             if full_meta {
-                if let Ok(d) = fetch_json(&format!("{}/api/events?limit=50", API)) {
+                if let Ok(d) = fetch_json(&format!("{}/api/events?limit=100", API)) {
                     snap.unseen = d["unseen"].as_i64().unwrap_or(0);
                     snap.events_seen_id = d["seenId"].as_i64().unwrap_or(0);
                     if let Some(arr) = d["events"].as_array() {
@@ -2152,7 +2339,7 @@ fn draw_lan_icon(p: &egui::Painter, rect: &egui::Rect) {
         egui::Pos2::new(rect.right() - 1.0, rect.bottom() - 2.5),
     );
     p.rect_filled(body, 1.5, screen);
-    p.rect_stroke(body, 1.5, egui::Stroke::new(1.1, outer));
+    p.rect_stroke(body, 1.5, egui::Stroke::new(1.1_f32, outer));
     p.rect_filled(
         egui::Rect::from_min_size(
             egui::Pos2::new(body.left() + 2.5, body.center().y - 1.0),
@@ -2167,7 +2354,7 @@ fn draw_lan_icon(p: &egui::Painter, rect: &egui::Rect) {
             egui::Pos2::new(cx - 4.0, rect.bottom() - 0.5),
             egui::Pos2::new(cx + 4.0, rect.bottom() - 0.5),
         ],
-        egui::Stroke::new(1.2, outer),
+        egui::Stroke::new(1.2_f32, outer),
     );
 }
 
@@ -2175,7 +2362,7 @@ fn draw_lan_icon(p: &egui::Painter, rect: &egui::Rect) {
 fn draw_globe_icon(p: &egui::Painter, rect: &egui::Rect, color: egui::Color32) {
     let c = rect.center();
     let r = (rect.width().min(rect.height()) * 0.44).max(3.5);
-    let stroke = egui::Stroke::new(1.0, color);
+    let stroke = egui::Stroke::new(1.0_f32, color);
     p.circle_stroke(c, r, stroke);
     p.line_segment(
         [egui::Pos2::new(c.x - r, c.y), egui::Pos2::new(c.x + r, c.y)],
@@ -2741,12 +2928,17 @@ struct PacketlyApp {
     anim_sel_key: String,
     clock_unix0: f64,
     clock_inst0: std::time::Instant,
+    scrub_lo: f64,
+    scrub_hi: f64,
+    scrub_drag: ScrubDrag,
+    export_note: Option<(String, std::time::Instant)>,
 }
 
 #[derive(Clone)]
 enum UiMsg {
     Refresh(Tab, RangeSel, UsagePeriod),
     Selection(Option<(f64, f64)>),
+    ScrubRange(Option<(f64, f64)>),
     AppDetail(Option<(i64, i64, i64)>),
     SetQuota {
         app_id: Option<i64>,
@@ -2758,9 +2950,14 @@ enum UiMsg {
         period: String,
     },
     MarkAlertsSeen,
+    SetAppMuted(i64, bool),
 }
 
 impl PacketlyApp {
+    fn is_scrub_zoomed(&self) -> bool {
+        self.scrub_lo > 0.001 || self.scrub_hi < 0.999
+    }
+
     fn theme(&self) -> Theme {
         match self.theme_kind {
             ThemeKind::Dark => Theme::dark(),
@@ -2781,23 +2978,23 @@ impl PacketlyApp {
         vis.window_fill = t.card;
         vis.extreme_bg_color = t.card2;
         vis.override_text_color = Some(t.text);
-        vis.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, t.text);
-        vis.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, t.border);
+        vis.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, t.text);
+        vis.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, t.border);
         vis.widgets.noninteractive.bg_fill = t.card2;
-        vis.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, t.text);
+        vis.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, t.text);
         vis.widgets.inactive.bg_fill = t.card;
         vis.widgets.inactive.weak_bg_fill = t.card;
-        vis.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.border);
-        vis.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, t.text);
+        vis.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, t.border);
+        vis.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, t.text);
         vis.widgets.hovered.bg_fill = t.card2;
         vis.widgets.hovered.weak_bg_fill = t.card2;
-        vis.widgets.active.fg_stroke = egui::Stroke::new(1.0, t.text);
+        vis.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, t.text);
         vis.widgets.active.bg_fill = t.card2;
         vis.widgets.active.weak_bg_fill = t.card2;
-        vis.widgets.open.fg_stroke = egui::Stroke::new(1.0, t.text);
+        vis.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, t.text);
         vis.widgets.open.bg_fill = t.card2;
         vis.widgets.open.weak_bg_fill = t.card2;
-        vis.selection.stroke = egui::Stroke::new(1.0, t.accent);
+        vis.selection.stroke = egui::Stroke::new(1.0_f32, t.accent);
         ctx.set_visuals(vis);
     }
 
@@ -2955,6 +3152,29 @@ impl PacketlyApp {
                         if !self.traffic_filter.is_empty() && ui.small_button("✕").clicked() {
                             self.traffic_filter.clear();
                         }
+                        ui.add_space(6.0);
+                        ui.menu_button("Export ▾", |ui| {
+                            if ui.button("Export CSV…").clicked() {
+                                let snap = self.snap.lock().unwrap().clone();
+                                let csv = export_traffic_csv(&self.sel.label(), &snap.apps, &snap.hosts);
+                                let msg = match write_export_to_downloads("traffic", "csv", &csv) {
+                                    Ok(f) => format!("Saved Downloads\\{}", f),
+                                    Err(e) => format!("Export failed: {}", e),
+                                };
+                                self.export_note = Some((msg, std::time::Instant::now()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Export JSON…").clicked() {
+                                let snap = self.snap.lock().unwrap().clone();
+                                let json = export_traffic_json(&self.sel.label(), &snap.apps, &snap.hosts);
+                                let msg = match write_export_to_downloads("traffic", "json", &json) {
+                                    Ok(f) => format!("Saved Downloads\\{}", f),
+                                    Err(e) => format!("Export failed: {}", e),
+                                };
+                                self.export_note = Some((msg, std::time::Instant::now()));
+                                ui.close_menu();
+                            }
+                        });
                     } else if self.tab == Tab::Usage {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.usage_filter)
@@ -2964,8 +3184,41 @@ impl PacketlyApp {
                         if !self.usage_filter.is_empty() && ui.small_button("✕").clicked() {
                             self.usage_filter.clear();
                         }
+                        ui.add_space(6.0);
+                        ui.menu_button("Export ▾", |ui| {
+                            if ui.button("Export CSV…").clicked() {
+                                let snap = self.snap.lock().unwrap().clone();
+                                let csv = export_usage_csv(self.period.label(), &snap.usage_per_app);
+                                let msg = match write_export_to_downloads("usage", "csv", &csv) {
+                                    Ok(f) => format!("Saved Downloads\\{}", f),
+                                    Err(e) => format!("Export failed: {}", e),
+                                };
+                                self.export_note = Some((msg, std::time::Instant::now()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Export JSON…").clicked() {
+                                let snap = self.snap.lock().unwrap().clone();
+                                let json = export_usage_json(
+                                    self.period.label(),
+                                    &snap.usage_per_app,
+                                    snap.usage_total,
+                                );
+                                let msg = match write_export_to_downloads("usage", "json", &json) {
+                                    Ok(f) => format!("Saved Downloads\\{}", f),
+                                    Err(e) => format!("Export failed: {}", e),
+                                };
+                                self.export_note = Some((msg, std::time::Instant::now()));
+                                ui.close_menu();
+                            }
+                        });
                     } else {
                         ui.weak("Filter");
+                    }
+                    if let Some((ref note, at)) = self.export_note {
+                        if at.elapsed() < Duration::from_secs(5) {
+                            ui.add_space(6.0);
+                            ui.weak(egui::RichText::new(note).size(11.0).color(t.accent));
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let custom_resp = ui.selectable_label(custom_active, "Custom…");
@@ -3059,6 +3312,9 @@ impl PacketlyApp {
                                         if ui.selectable_label(is_sel, r.label()).clicked() {
                                             self.sel = RangeSel::Preset(r);
                                             self.show_custom = false;
+                                            self.scrub_lo = 0.0;
+                                            self.scrub_hi = 1.0;
+                                            self.scrub_drag = ScrubDrag::None;
                                             let _ = self.tx.send(UiMsg::Refresh(
                                                 self.tab,
                                                 self.sel.clone(),
@@ -3076,223 +3332,608 @@ impl PacketlyApp {
 
     fn summary_bar(&mut self, ctx: &egui::Context) {
         let t = self.theme();
+        let dark_theme = t.text.r() > 128;
         egui::TopBottomPanel::bottom("summary")
             .frame(egui::Frame::none().fill(t.card).inner_margin(egui::Margin::symmetric(16.0, 8.0)))
             .show(ctx, |ui| {
                 let snap = self.snap.lock().unwrap().clone();
                 let sel_active = self.tab == Tab::Graph && snap.sel.is_some();
-                let (span_secs, total_in, total_out, lanwan) = if let Some(sd) =
-                    snap.sel.as_ref().filter(|_| self.tab == Tab::Graph)
-                {
-                    (
-                        (sd.t1 - sd.t0).max(1.0),
-                        sd.total_in,
-                        sd.total_out,
-                        sd.lanwan,
-                    )
-                } else {
-                    (
-                        snap.traffic
-                            .as_ref()
-                            .map(|tr| (tr.to - tr.from).max(1.0))
-                            .unwrap_or(1.0),
-                        snap.lanwan.lan_in + snap.lanwan.wan_in,
-                        snap.lanwan.lan_out + snap.lanwan.wan_out,
-                        snap.lanwan,
-                    )
-                };
+                let scrub_zoomed = self.tab == Tab::Graph && self.is_scrub_zoomed();
 
-                ui.horizontal(|ui| {
-                    let total = total_in + total_out;
-                    let frac = if total > 0.0 { total_in / total } else { 0.5 } as f32;
-                    let cx = ui.cursor().left() + 34.0;
-                    let cy = ui.cursor().top() + 26.0;
-                    let r = 22.0;
-                    let painter = ui.painter();
-                    let segs = 40;
-                    let start = -220.0_f32.to_radians();
-                    let sweep = 260.0_f32.to_radians();
-                    let mut pink = Vec::new();
-                    let mut yellow = Vec::new();
-                    for i in 0..=segs {
-                        let a = start + sweep * (i as f32 / segs as f32);
-                        let pt = egui::Pos2::new(cx + r * a.cos(), cy + r * a.sin());
-                        let f = i as f32 / segs as f32;
-                        if f <= frac {
-                            pink.push(pt);
-                        } else {
-                            yellow.push(pt);
+                let mut base_in = snap.lanwan.lan_in + snap.lanwan.wan_in;
+                let mut base_out = snap.lanwan.lan_out + snap.lanwan.wan_out;
+                let mut base_lanwan = snap.lanwan;
+                let base_span = snap
+                    .traffic
+                    .as_ref()
+                    .map(|tr| (tr.to - tr.from).max(1.0))
+                    .unwrap_or(1.0);
+
+                // Determine full overview domain [mx0, mx1] & cached mini curves
+                let mut mx0 = snap.traffic.as_ref().map(|tr| tr.from).unwrap_or(0.0);
+                let mut mx1 = snap.traffic.as_ref().map(|tr| tr.to).unwrap_or(0.0);
+                let mini_series_opt = snap.traffic.as_ref().map(|traffic| {
+                    let ver = traffic_ver(traffic);
+                    let mut cache = self.cache.lock().unwrap();
+                    let stale = cache
+                        .mini
+                        .as_ref()
+                        .map_or(true, |(v, th, _)| *v != ver || *th != self.theme_kind);
+                    if stale {
+                        let p = pivot(traffic, t.in_c, t.out_c);
+                        let mr = if p.bucket <= 1.5 { 2usize } else { 1usize };
+                        let mut curves: Vec<Vec<[f64; 2]>> = p
+                            .series
+                            .iter()
+                            .map(|s| {
+                                let pass1 = moving_avg(&s.points, mr);
+                                let pass2 = moving_avg(&pass1, 1);
+                                let pass3 = moving_avg(&pass2, 1);
+                                smooth(&pass3, 420)
+                            })
+                            .collect();
+                        let mut m_max = 0.0_f64;
+                        for pts in &curves {
+                            for pt in pts {
+                                m_max = m_max.max(pt[1]);
+                            }
+                        }
+                        if m_max > 0.0 && p.y_max > 0.0 {
+                            let mk = p.y_max / m_max;
+                            for pts in &mut curves {
+                                for pt in pts.iter_mut() {
+                                    pt[1] *= mk;
+                                }
+                            }
+                        }
+                        cache.mini = Some((ver, self.theme_kind, Arc::new(curves)));
+                    }
+                    cache.mini.as_ref().unwrap().2.clone()
+                });
+                if let Some(ref mini_series) = mini_series_opt {
+                    for pts in mini_series.iter() {
+                        if let (Some(a), Some(b)) = (pts.first(), pts.last()) {
+                            mx0 = mx0.min(a[0]);
+                            mx1 = mx1.max(b[0]);
                         }
                     }
-                    if pink.len() > 1 {
-                        painter.add(egui::Shape::line(pink, egui::Stroke::new(4.0, t.in_c)));
-                    }
-                    if yellow.len() > 1 {
-                        painter.add(egui::Shape::line(yellow, egui::Stroke::new(4.0, t.out_c)));
-                    }
-                    ui.allocate_space(egui::vec2(74.0, 54.0));
+                }
+                let full_span = (mx1 - mx0).max(1.0);
+                let zoom_t0 = mx0 + self.scrub_lo * full_span;
+                let zoom_t1 = mx0 + self.scrub_hi * full_span;
 
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("down {}", fmt_b(total_in)))
-                                    .size(15.0)
-                                    .color(t.in_c)
-                                    .strong(),
-                            );
-                            if sel_active {
-                                ui.label(
-                                    egui::RichText::new("Selected")
-                                        .size(10.0)
-                                        .color(egui::Color32::from_rgb(110, 205, 165))
-                                        .strong(),
+                let (span_secs, total_in, total_out, lanwan, in_rate_text, out_rate_text) =
+                    if let Some(sd) = snap.sel.as_ref().filter(|_| self.tab == Tab::Graph) {
+                        let sp = (sd.t1 - sd.t0).max(1.0);
+                        (
+                            sp,
+                            sd.total_in,
+                            sd.total_out,
+                            sd.lanwan,
+                            fmt_rate(sd.total_in, sp),
+                            fmt_rate(sd.total_out, sp),
+                        )
+                    } else if scrub_zoomed {
+                        if let Some(ref tr) = snap.traffic {
+                            let mut zi = 0.0_f64;
+                            let mut zo = 0.0_f64;
+                            for r in &tr.rows {
+                                if r.0 >= zoom_t0 && r.0 <= zoom_t1 {
+                                    zi += r.2;
+                                    zo += r.3;
+                                }
+                            }
+                            base_in = zi;
+                            base_out = zo;
+                            if let Some(slw) = snap.scrub_lanwan {
+                                base_lanwan = slw;
+                            } else {
+                                let wtot = (snap.lanwan.wan_in + snap.lanwan.wan_out)
+                                    + (snap.lanwan.lan_in + snap.lanwan.lan_out);
+                                if wtot > 0.0 {
+                                    let scale = ((zi + zo) / wtot).clamp(0.0, 1.0);
+                                    base_lanwan = LanWan {
+                                        lan_in: snap.lanwan.lan_in * scale,
+                                        lan_out: snap.lanwan.lan_out * scale,
+                                        wan_in: snap.lanwan.wan_in * scale,
+                                        wan_out: snap.lanwan.wan_out * scale,
+                                        live_in_bps: 0.0,
+                                        live_out_bps: 0.0,
+                                    };
+                                }
+                            }
+                        }
+                        let sp = (zoom_t1 - zoom_t0).max(1.0);
+                        (
+                            sp,
+                            base_in,
+                            base_out,
+                            base_lanwan,
+                            fmt_rate(base_in, sp),
+                            fmt_rate(base_out, sp),
+                        )
+                    } else {
+                        (
+                            base_span,
+                            base_in,
+                            base_out,
+                            base_lanwan,
+                            fmt_rate(snap.lanwan.live_in_bps, 1.0),
+                            fmt_rate(snap.lanwan.live_out_bps, 1.0),
+                        )
+                    };
+                let _ = span_secs;
+
+                let full_w = ui.available_width().max(240.0);
+
+                // ---- ROW 1: Download stats | ↓ | Semicircle Arc Gauge (bell+ & total) | ↑ | Upload stats | Divider | WAN & LAN split bars ----
+                let (r1, _) = ui.allocate_exact_size(egui::vec2(full_w, 54.0), egui::Sense::hover());
+                let p = ui.painter();
+
+                let val_w = 78.0_f32;
+                let arrow_w = 18.0_f32;
+                let arc_box_w = 76.0_f32;
+                let x_down = r1.left();
+                let x_arr_d = x_down + val_w + 4.0;
+                let x_arc = x_arr_d + arrow_w + 6.0;
+                let x_arr_u = x_arc + arc_box_w + 6.0;
+                let x_up = x_arr_u + arrow_w + 4.0;
+                let x_div = x_up + val_w + 18.0;
+                let cy_row = r1.center().y;
+
+                // Download value (right-aligned) + live/slice rate
+                p.text(
+                    egui::Pos2::new(x_down + val_w, cy_row - 8.0),
+                    egui::Align2::RIGHT_CENTER,
+                    fmt_b(total_in),
+                    egui::FontId::proportional(14.5),
+                    t.text,
+                );
+                p.text(
+                    egui::Pos2::new(x_down + val_w, cy_row + 10.0),
+                    egui::Align2::RIGHT_CENTER,
+                    &in_rate_text,
+                    egui::FontId::proportional(11.0),
+                    t.dim,
+                );
+                if sel_active || scrub_zoomed {
+                    p.text(
+                        egui::Pos2::new(x_down, cy_row - 19.0),
+                        egui::Align2::LEFT_CENTER,
+                        if sel_active { "Selected" } else { "Zoomed" },
+                        egui::FontId::proportional(9.5),
+                        egui::Color32::from_rgb(110, 205, 165),
+                    );
+                }
+
+                // Crisp painted download arrow ↓
+                draw_arrow_v(p, egui::Pos2::new(x_arr_d + arrow_w * 0.5, cy_row), true, t.in_c);
+
+                // Center 180-degree semicircle arc gauge (flat open bottom from -PI to 0)
+                let arc_rect = egui::Rect::from_min_size(
+                    egui::Pos2::new(x_arc, r1.top()),
+                    egui::vec2(arc_box_w, r1.height()),
+                );
+                let arc_cx = arc_rect.center().x;
+                let arc_cy = arc_rect.bottom() - 8.0;
+                let arc_r = 28.0_f32;
+                let grand_io = total_in + total_out;
+                let segs = 40usize;
+                if grand_io > 0.0 {
+                    let frac = (total_in / grand_io).clamp(0.0, 1.0) as f32;
+                    let mut left_pts = Vec::new();
+                    let mut right_pts = Vec::new();
+                    for i in 0..=segs {
+                        let f = i as f32 / segs as f32;
+                        let a = -std::f32::consts::PI + std::f32::consts::PI * f;
+                        let pt = egui::Pos2::new(arc_cx + arc_r * a.cos(), arc_cy + arc_r * a.sin());
+                        if f <= frac {
+                            left_pts.push(pt);
+                        }
+                        if f >= frac {
+                            right_pts.push(pt);
+                        }
+                    }
+                    if left_pts.len() >= 2 {
+                        p.add(egui::Shape::line(left_pts, egui::Stroke::new(4.5_f32, t.in_c)));
+                    }
+                    if right_pts.len() >= 2 {
+                        p.add(egui::Shape::line(right_pts, egui::Stroke::new(4.5_f32, t.out_c)));
+                    }
+                } else {
+                    let mut track = Vec::with_capacity(segs + 1);
+                    for i in 0..=segs {
+                        let a = -std::f32::consts::PI + std::f32::consts::PI * (i as f32 / segs as f32);
+                        track.push(egui::Pos2::new(arc_cx + arc_r * a.cos(), arc_cy + arc_r * a.sin()));
+                    }
+                    p.add(egui::Shape::line(track, egui::Stroke::new(4.5_f32, t.card2)));
+                }
+
+                // Bell+ icon inside semicircle (click jumps to Alerts) + bold combined total below it
+                let bell_center = egui::Pos2::new(arc_cx, arc_cy - 17.5);
+                let bell_hit = egui::Rect::from_center_size(bell_center, egui::vec2(22.0, 18.0));
+                let bell_resp = ui.interact(
+                    bell_hit,
+                    egui::Id::new("summary-bell-btn"),
+                    egui::Sense::click(),
+                );
+                let bell_col = if snap.unseen > 0 || bell_resp.hovered() {
+                    egui::Color32::from_rgb(232, 148, 58)
+                } else {
+                    t.dim
+                };
+                draw_bell_plus_icon(p, bell_center, bell_col);
+                if bell_resp.clicked() {
+                    self.tab = Tab::Alerts;
+                    let _ = self.tx.send(UiMsg::Refresh(self.tab, self.sel.clone(), self.period));
+                }
+                let unread_tip = if snap.unseen > 0 {
+                    format!("{} unread alerts — click to view", snap.unseen)
+                } else {
+                    "View Alerts".to_string()
+                };
+                bell_resp.on_hover_text(unread_tip);
+
+                p.text(
+                    egui::Pos2::new(arc_cx, arc_cy - 1.0),
+                    egui::Align2::CENTER_CENTER,
+                    fmt_b(grand_io),
+                    egui::FontId::proportional(13.5),
+                    t.text,
+                );
+
+                // Crisp painted upload arrow ↑
+                draw_arrow_v(p, egui::Pos2::new(x_arr_u + arrow_w * 0.5, cy_row), false, t.out_c);
+
+                // Upload value (left-aligned) + live/slice rate
+                p.text(
+                    egui::Pos2::new(x_up, cy_row - 8.0),
+                    egui::Align2::LEFT_CENTER,
+                    fmt_b(total_out),
+                    egui::FontId::proportional(14.5),
+                    t.text,
+                );
+                p.text(
+                    egui::Pos2::new(x_up, cy_row + 10.0),
+                    egui::Align2::LEFT_CENTER,
+                    &out_rate_text,
+                    egui::FontId::proportional(11.0),
+                    t.dim,
+                );
+
+                // Vertical divider between totals and WAN/LAN
+                p.line_segment(
+                    [
+                        egui::Pos2::new(x_div, r1.top() + 8.0),
+                        egui::Pos2::new(x_div, r1.bottom() - 8.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, t.border),
+                );
+
+                // Right WAN & LAN stacked rows with dual-color proportional split bars
+                let wl_left = x_div + 18.0;
+                let wl_right = r1.right() - 2.0;
+                if wl_right > wl_left + 120.0 {
+                    let lbl_w = 32.0_f32;
+                    let num_w = 72.0_f32;
+                    let bar_left = wl_left + lbl_w + num_w + 14.0;
+                    let bar_avail = (wl_right - bar_left).max(16.0);
+                    let wan_tot = lanwan.wan_in + lanwan.wan_out;
+                    let lan_tot = lanwan.lan_in + lanwan.lan_out;
+                    let max_wl = wan_tot.max(lan_tot).max(1.0);
+                    let row_ys = [cy_row - 9.0, cy_row + 10.0];
+
+                    for (idx, (label, row_in, row_out)) in [
+                        ("WAN", lanwan.wan_in, lanwan.wan_out),
+                        ("LAN", lanwan.lan_in, lanwan.lan_out),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let ry = row_ys[idx];
+                        let row_tot = row_in + row_out;
+                        p.text(
+                            egui::Pos2::new(wl_left, ry),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(11.5),
+                            t.dim,
+                        );
+                        p.text(
+                            egui::Pos2::new(wl_left + lbl_w + num_w, ry),
+                            egui::Align2::RIGHT_CENTER,
+                            fmt_b(row_tot),
+                            egui::FontId::proportional(12.5),
+                            t.text,
+                        );
+                        if row_tot > 0.0 {
+                            let fill_w = ((row_tot / max_wl) as f32 * bar_avail).max(6.0);
+                            let in_share = (row_in / row_tot).clamp(0.0, 1.0) as f32;
+                            let in_w = (fill_w * in_share).round();
+                            let out_w = (fill_w - in_w).max(0.0);
+                            let bar_top = ry - 2.5;
+                            let bar_h = 5.0_f32;
+
+                            if in_w >= 1.0 && out_w >= 1.0 {
+                                p.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::Pos2::new(bar_left, bar_top),
+                                        egui::vec2(in_w + 2.0, bar_h),
+                                    ),
+                                    2.5_f32,
+                                    t.in_c,
+                                );
+                                p.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::Pos2::new(bar_left + in_w, bar_top),
+                                        egui::vec2(out_w, bar_h),
+                                    ),
+                                    2.5_f32,
+                                    t.out_c,
+                                );
+                            } else {
+                                let single_col = if in_w >= out_w { t.in_c } else { t.out_c };
+                                p.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::Pos2::new(bar_left, bar_top),
+                                        egui::vec2(fill_w, bar_h),
+                                    ),
+                                    2.5_f32,
+                                    single_col,
                                 );
                             }
-                        });
-                        ui.weak(egui::RichText::new(fmt_rate(total_in, span_secs)).size(11.0).color(t.dim));
-                    });
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("up {}", fmt_b(total_out)))
-                                .size(15.0)
-                                .color(t.out_c)
-                                .strong(),
-                        );
-                        ui.weak(egui::RichText::new(fmt_rate(total_out, span_secs)).size(11.0).color(t.dim));
-                    });
-                    ui.add_space(24.0);
-
-                    ui.vertical(|ui| {
-                        let grand = (total_in + total_out).max(1.0);
-                        for (label, i, o, color) in [
-                            ("WAN", lanwan.wan_in, lanwan.wan_out, t.out_c),
-                            ("LAN", lanwan.lan_in, lanwan.lan_out, t.in_c),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.weak(egui::RichText::new(label).size(12.0));
-                                ui.weak(fmt_b(i + o));
-                                let w = (ui.available_width() - 4.0).max(20.0);
-                                let (rect, _) =
-                                    ui.allocate_exact_size(egui::vec2(w, 5.0), egui::Sense::hover());
-                                let painter = ui.painter();
-                                painter.rect_filled(rect, 2.5, t.card2);
-                                let share = ((i + o) / grand).min(1.0) as f32;
-                                if share > 0.0 {
-                                    painter.rect_filled(
-                                        egui::Rect::from_min_size(
-                                            rect.left_top(),
-                                            egui::vec2(rect.width() * share, 5.0),
-                                        ),
-                                        2.5,
-                                        color,
-                                    );
-                                }
-                            });
                         }
+                    }
+                }
 
-                        if let Some(traffic) = &snap.traffic {
-                            // mini timeline is cached per data version; sharper smoothing
-                            // + dual upload/download silhouettes match the main chart
-                            let ver = traffic_ver(traffic);
-                            let mini_series = {
-                                let mut cache = self.cache.lock().unwrap();
-                                let stale = cache
-                                    .mini
-                                    .as_ref()
-                                    .map_or(true, |(v, th, _)| *v != ver || *th != self.theme_kind);
-                                if stale {
-                                    let p = pivot(traffic, t.in_c, t.out_c);
-                                    let mr = if p.bucket <= 1.5 { 2usize } else { 1usize };
-                                    let mut curves: Vec<Vec<[f64; 2]>> = p
-                                        .series
-                                        .iter()
-                                        .map(|s| {
-                                            let pass1 = moving_avg(&s.points, mr);
-                                            let pass2 = moving_avg(&pass1, 1);
-                                            let pass3 = moving_avg(&pass2, 1);
-                                            smooth(&pass3, 420)
-                                        })
-                                        .collect();
-                                    let mut m_max = 0.0_f64;
-                                    for pts in &curves {
-                                        for pt in pts {
-                                            m_max = m_max.max(pt[1]);
-                                        }
-                                    }
-                                    if m_max > 0.0 && p.y_max > 0.0 {
-                                        let mk = p.y_max / m_max;
-                                        for pts in &mut curves {
-                                            for pt in pts.iter_mut() {
-                                                pt[1] *= mk;
-                                            }
-                                        }
-                                    }
-                                    cache.mini = Some((ver, self.theme_kind, Arc::new(curves)));
-                                }
-                                cache.mini.as_ref().unwrap().2.clone()
-                            };
-                            let mini_colors = [t.out_c, t.in_c];
-                            let (mrect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width().max(1.0), 44.0),
-                                egui::Sense::hover(),
-                            );
-                            let mpainter = ui.painter_at(mrect);
-                            mpainter.rect_filled(mrect, 4.0, t.plot_bg);
-                            let mut mx0 = f64::INFINITY;
-                            let mut mx1 = f64::NEG_INFINITY;
-                            let mut my_max = 1.0_f64;
-                            for pts in mini_series.iter() {
-                                if let (Some(a), Some(b)) = (pts.first(), pts.last()) {
-                                    mx0 = mx0.min(a[0]);
-                                    mx1 = mx1.max(b[0]);
-                                }
-                                for pt in pts {
-                                    my_max = my_max.max(pt[1]);
-                                }
+                ui.add_space(6.0);
+
+                // ---- ROW 2: Full-width overview minimap (curves + alert pins + inline time ticks) & interactive scrubber rail ----
+                let mheight = 54.0_f32;
+                let rail_h = 18.0_f32;
+                let (scrub_rect, scrub_resp) = ui.allocate_exact_size(
+                    egui::vec2(full_w, mheight + rail_h),
+                    egui::Sense::click_and_drag(),
+                );
+                let mrect = egui::Rect::from_min_size(
+                    scrub_rect.min,
+                    egui::vec2(scrub_rect.width(), mheight),
+                );
+                let mpainter = ui.painter_at(mrect);
+                let mini_bg = if dark_theme {
+                    srgb_alpha(t.plot_bg, 0.92)
+                } else {
+                    t.plot_bg
+                };
+                mpainter.rect_filled(mrect, 3.0_f32, mini_bg);
+                mpainter.rect_stroke(mrect, 3.0_f32, egui::Stroke::new(1.0_f32, t.border));
+
+                let ticks_band_h = 16.0_f32;
+                let mtop = mrect.top() + 4.0;
+                let mbase = mrect.bottom() - ticks_band_h - 1.0;
+                let mh = (mbase - mtop).max(1.0);
+                let mw = mrect.width().max(1.0);
+
+                mpainter.line_segment(
+                    [
+                        egui::Pos2::new(mrect.left(), mbase),
+                        egui::Pos2::new(mrect.right(), mbase),
+                    ],
+                    egui::Stroke::new(1.0_f32, srgb_alpha(t.border, 0.65)),
+                );
+
+                if let Some(ref mini_series) = mini_series_opt {
+                    if mx1 > mx0 {
+                        let mspan_x = (mx1 - mx0).max(1e-6);
+                        let mut my_max = 1.0_f64;
+                        for pts in mini_series.iter() {
+                            for pt in pts {
+                                my_max = my_max.max(pt[1]);
                             }
-                            if mx1 > mx0 {
-                                let mspan_x = (mx1 - mx0).max(1e-6);
-                                let mtop = mrect.top() + 3.0;
-                                let mbase = mrect.bottom() - 2.0;
-                                let mh = (mbase - mtop).max(1.0);
-                                let my_top = my_max * 1.12;
-                                let mw = mrect.width().max(1.0);
-                                let dark_theme = t.text.r() > 128;
-                                let (ma_top, ma_bot) =
-                                    if dark_theme { (0.32, 0.08) } else { (0.38, 0.12) };
-                                let mini_screen: Vec<Vec<egui::Pos2>> = mini_series
-                                    .iter()
-                                    .map(|pts| {
-                                        pts.iter()
-                                            .map(|pt| {
-                                                let x = mrect.left()
-                                                    + (((pt[0] - mx0) / mspan_x) as f32) * mw;
-                                                let y = mbase
-                                                    - (((pt[1].min(my_top)) / my_top) as f32) * mh;
-                                                egui::Pos2::new(x, y)
-                                            })
-                                            .collect()
+                        }
+                        let my_top = my_max * 1.12;
+                        let mini_colors = [t.out_c, t.in_c];
+                        let (ma_top, ma_bot) = if dark_theme { (0.30, 0.06) } else { (0.38, 0.12) };
+                        let mini_screen: Vec<Vec<egui::Pos2>> = mini_series
+                            .iter()
+                            .map(|pts| {
+                                pts.iter()
+                                    .map(|pt| {
+                                        let x = mrect.left() + (((pt[0] - mx0) / mspan_x) as f32) * mw;
+                                        let y = mbase - (((pt[1].min(my_top)) / my_top) as f32) * mh;
+                                        egui::Pos2::new(x, y)
                                     })
-                                    .collect();
-                                for (idx, spts) in mini_screen.iter().enumerate() {
-                                    let c = mini_colors[idx % mini_colors.len()];
-                                    paint_gradient_fill(
-                                        &mpainter, spts, c, mtop, mbase, ma_top, ma_bot,
-                                    );
-                                }
-                                for (idx, spts) in mini_screen.iter().enumerate() {
-                                    if spts.len() >= 2 {
-                                        let c = mini_colors[idx % mini_colors.len()];
-                                        mpainter.add(egui::Shape::line(
-                                            spts.clone(),
-                                            egui::Stroke::new(1.1, c),
-                                        ));
-                                    }
+                                    .collect()
+                            })
+                            .collect();
+                        for (idx, spts) in mini_screen.iter().enumerate() {
+                            let c = mini_colors[idx % mini_colors.len()];
+                            paint_gradient_fill(&mpainter, spts, c, mtop, mbase, ma_top, ma_bot);
+                        }
+                        for (idx, spts) in mini_screen.iter().enumerate() {
+                            if spts.len() >= 2 {
+                                let c = mini_colors[idx % mini_colors.len()];
+                                mpainter.add(egui::Shape::line(
+                                    spts.clone(),
+                                    egui::Stroke::new(1.1_f32, c),
+                                ));
+                            }
+                        }
+
+                        // Inline time ticks tucked cleanly along the bottom strip inside the minimap
+                        let step = self.sel.x_step(mspan_x);
+                        let amode = axis_mode_for(&self.sel, mspan_x);
+                        let ticks = time_ticks(mx0, mx1, step);
+                        let mut last_lbl_x = f32::NEG_INFINITY;
+                        for ts in ticks {
+                            let tx = mrect.left() + (((ts - mx0) / mspan_x) as f32) * mw;
+                            if tx - last_lbl_x >= 56.0 && tx > mrect.left() + 24.0 && tx < mrect.right() - 24.0 {
+                                mpainter.line_segment(
+                                    [
+                                        egui::Pos2::new(tx, mbase),
+                                        egui::Pos2::new(tx, mbase + 3.0),
+                                    ],
+                                    egui::Stroke::new(1.0_f32, srgb_alpha(t.border, 0.9)),
+                                );
+                                mpainter.text(
+                                    egui::Pos2::new(tx, mrect.bottom() - 6.5),
+                                    egui::Align2::CENTER_CENTER,
+                                    fmt_time_axis(ts, amode),
+                                    egui::FontId::proportional(9.5),
+                                    t.dim,
+                                );
+                                last_lbl_x = tx;
+                            }
+                        }
+
+                        // Orange alert pins plotted onto the minimap timeline
+                        let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+                        let mut hovered_pin_tip: Option<String> = None;
+                        let pin_col = egui::Color32::from_rgb(232, 148, 58);
+                        let pin_rim = egui::Color32::from_rgb(255, 206, 130);
+                        for ev in &snap.events {
+                            if alert_is_log(ev) || ev.ts < mx0 || ev.ts > mx1 {
+                                continue;
+                            }
+                            let px = mrect.left() + (((ev.ts - mx0) / mspan_x) as f32) * mw;
+                            let py = (mbase - 11.0).max(mtop + 5.0);
+                            mpainter.line_segment(
+                                [egui::Pos2::new(px, py + 2.5), egui::Pos2::new(px, mbase - 1.0)],
+                                egui::Stroke::new(1.0_f32, srgb_alpha(pin_col, 0.75)),
+                            );
+                            mpainter.circle_filled(egui::Pos2::new(px, py), 3.0_f32, pin_col);
+                            mpainter.circle_filled(egui::Pos2::new(px - 0.8, py - 0.8), 1.0_f32, pin_rim);
+                            if let Some(hp) = hover_pos {
+                                if hp.distance(egui::Pos2::new(px, py)) <= 8.0 {
+                                    let pa = parse_alert(ev);
+                                    let msg: String = pa.segments.iter().map(|(s, _)| s.as_str()).collect();
+                                    hovered_pin_tip = Some(format!(
+                                        "{}\n{}",
+                                        fmt_time_tooltip(ev.ts),
+                                        msg
+                                    ));
                                 }
                             }
                         }
-                    });
-                });
+                        if let Some(tip) = hovered_pin_tip {
+                            egui::show_tooltip_text(
+                                ctx,
+                                ui.layer_id(),
+                                egui::Id::new("minimap-pin-tip"),
+                                tip,
+                            );
+                        }
+                    }
+                }
+
+                // Dimmed outer overlays + crisp boundary vertical hairlines
+                let x_lo = scrub_rect.left() + (self.scrub_lo as f32) * mw;
+                let x_hi = scrub_rect.left() + (self.scrub_hi as f32) * mw;
+                let mask_col = if dark_theme {
+                    egui::Color32::from_rgba_unmultiplied(8, 10, 18, 128)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(20, 28, 44, 56)
+                };
+                if x_lo > mrect.left() + 1.0 {
+                    mpainter.rect_filled(
+                        egui::Rect::from_min_max(mrect.min, egui::Pos2::new(x_lo, mrect.bottom())),
+                        0.0_f32,
+                        mask_col,
+                    );
+                }
+                if x_hi < mrect.right() - 1.0 {
+                    mpainter.rect_filled(
+                        egui::Rect::from_min_max(egui::Pos2::new(x_hi, mrect.top()), mrect.max),
+                        0.0_f32,
+                        mask_col,
+                    );
+                }
+                if scrub_zoomed || self.scrub_drag != ScrubDrag::None {
+                    let edge_col = srgb_alpha(t.accent, 0.85);
+                    mpainter.line_segment(
+                        [egui::Pos2::new(x_lo, mrect.top()), egui::Pos2::new(x_lo, mrect.bottom())],
+                        egui::Stroke::new(1.2_f32, edge_col),
+                    );
+                    mpainter.line_segment(
+                        [egui::Pos2::new(x_hi, mrect.top()), egui::Pos2::new(x_hi, mrect.bottom())],
+                        egui::Stroke::new(1.2_f32, edge_col),
+                    );
+                }
+
+                // Bottom scrubber rail + left/right circular draggable thumb handles
+                let rail_y = mrect.bottom() + rail_h * 0.52;
+                let rp = ui.painter_at(scrub_rect.expand(8.0));
+                rp.line_segment(
+                    [
+                        egui::Pos2::new(scrub_rect.left(), rail_y),
+                        egui::Pos2::new(scrub_rect.right(), rail_y),
+                    ],
+                    egui::Stroke::new(2.0_f32, srgb_alpha(t.border, 0.9)),
+                );
+                rp.line_segment(
+                    [
+                        egui::Pos2::new(x_lo, rail_y),
+                        egui::Pos2::new(x_hi, rail_y),
+                    ],
+                    egui::Stroke::new(2.0_f32, if scrub_zoomed { t.accent } else { srgb_alpha(t.dim, 0.65) }),
+                );
+                let handle_fill = if dark_theme {
+                    egui::Color32::from_rgb(138, 146, 162)
+                } else {
+                    t.card
+                };
+                for hx in [x_lo, x_hi] {
+                    rp.circle_filled(egui::Pos2::new(hx, rail_y), 5.5_f32, handle_fill);
+                    rp.circle_stroke(
+                        egui::Pos2::new(hx, rail_y),
+                        5.5_f32,
+                        egui::Stroke::new(1.4_f32, if scrub_zoomed { t.accent } else { t.dim }),
+                    );
+                }
+
+                // Scrubber pointer interactions (handle drag, middle pan, double-click reset)
+                if self.tab == Tab::Graph {
+                    if scrub_resp.double_clicked() {
+                        self.scrub_lo = 0.0;
+                        self.scrub_hi = 1.0;
+                        self.scrub_drag = ScrubDrag::None;
+                        let _ = self.tx.send(UiMsg::ScrubRange(None));
+                    }
+                    if scrub_resp.drag_started() {
+                        if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                            let frac = ((pos.x - scrub_rect.left()) / mw) as f64;
+                            if (pos.x - x_lo).abs() <= 12.0 {
+                                self.scrub_drag = ScrubDrag::Left;
+                            } else if (pos.x - x_hi).abs() <= 12.0 {
+                                self.scrub_drag = ScrubDrag::Right;
+                            } else if scrub_zoomed && pos.x > x_lo && pos.x < x_hi {
+                                self.scrub_drag = ScrubDrag::Pan {
+                                    anchor_frac: frac.clamp(0.0, 1.0),
+                                    orig_lo: self.scrub_lo,
+                                    orig_hi: self.scrub_hi,
+                                };
+                            }
+                        }
+                    }
+                    if scrub_resp.dragged() && self.scrub_drag != ScrubDrag::None {
+                        if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                            let frac = ((pos.x - scrub_rect.left()) / mw) as f64;
+                            let (nlo, nhi) = apply_scrub_drag(self.scrub_lo, self.scrub_hi, self.scrub_drag, frac);
+                            self.scrub_lo = nlo;
+                            self.scrub_hi = nhi;
+                        }
+                    }
+                    if scrub_resp.drag_stopped() && self.scrub_drag != ScrubDrag::None {
+                        self.scrub_drag = ScrubDrag::None;
+                        if self.is_scrub_zoomed() {
+                            let z0 = mx0 + self.scrub_lo * full_span;
+                            let z1 = mx0 + self.scrub_hi * full_span;
+                            let _ = self.tx.send(UiMsg::ScrubRange(Some((z0, z1))));
+                        } else {
+                            let _ = self.tx.send(UiMsg::ScrubRange(None));
+                        }
+                    }
+                }
             });
 }
 
@@ -3502,7 +4143,10 @@ impl PacketlyApp {
                                 let sel_key = self.sel.query();
                                 let is_live_5m = matches!(self.sel, RangeSel::Preset(Range::M5));
                                 let is_custom = matches!(self.sel, RangeSel::Custom(_, _));
-                                let is_paused = snap.sel.is_some() || self.sel_drag.is_some();
+                                let is_paused = snap.sel.is_some()
+                                    || self.sel_drag.is_some()
+                                    || self.is_scrub_zoomed()
+                                    || self.scrub_drag != ScrubDrag::None;
                                 let span_full = (p.x1 - p.x0).max(p.bucket);
 
                                 let mut wall_now =
@@ -3547,6 +4191,9 @@ impl PacketlyApp {
                                 let mut need_repaint = false;
                                 if range_changed {
                                     self.anim_sel_key = sel_key;
+                                    self.scrub_lo = 0.0;
+                                    self.scrub_hi = 1.0;
+                                    self.scrub_drag = ScrubDrag::None;
                                     self.anim_x1 = if is_live_5m && span_full > 20.0 {
                                         ideal_live_x1
                                     } else {
@@ -3592,8 +4239,18 @@ impl PacketlyApp {
                                     }
                                 }
 
-                                let view_x1 = self.anim_x1.clamp(min_x1, live_ceil);
-                                let view_x0 = (view_x1 - vis_span).max(p.x0);
+                                let base_x1 = self.anim_x1.clamp(min_x1, live_ceil);
+                                let base_x0 = (base_x1 - vis_span).max(p.x0);
+                                let base_span = (base_x1 - base_x0).max(p.bucket);
+                                let (view_x0, view_x1) = if self.is_scrub_zoomed()
+                                    || self.scrub_drag != ScrubDrag::None
+                                {
+                                    let lo = self.scrub_lo.clamp(0.0, 0.98);
+                                    let hi = self.scrub_hi.clamp((lo + 0.02).min(1.0), 1.0);
+                                    (base_x0 + lo * base_span, base_x0 + hi * base_span)
+                                } else {
+                                    (base_x0, base_x1)
+                                };
                                 let y_top = self.anim_y_top.max(1024.0);
                                 let y_step = nice_step(target_y_top / 8.0);
                                 let cur_k = self.anim_k;
@@ -3652,7 +4309,7 @@ impl PacketlyApp {
                                                 egui::Pos2::new(px, rect.top()),
                                                 egui::Pos2::new(px, rect.bottom()),
                                             ],
-                                            egui::Stroke::new(1.0, vgrid),
+                                            egui::Stroke::new(1.0_f32, vgrid),
                                         );
                                     }
                                     let mut y_labels: Vec<(f64, f32)> = Vec::new();
@@ -3665,7 +4322,7 @@ impl PacketlyApp {
                                                     egui::Pos2::new(rect.left(), py),
                                                     egui::Pos2::new(rect.right(), py),
                                                 ],
-                                                egui::Stroke::new(1.0, t.grid),
+                                                egui::Stroke::new(1.0_f32, t.grid),
                                             );
                                             if py >= rect.top() + 10.0 {
                                                 y_labels.push((yv, py));
@@ -3715,7 +4372,7 @@ impl PacketlyApp {
                                         if spts.len() >= 2 {
                                             painter.add(egui::Shape::line(
                                                 spts.clone(),
-                                                egui::Stroke::new(1.7, s.color),
+                                                egui::Stroke::new(1.7_f32, s.color),
                                             ));
                                         }
                                     }
@@ -4326,7 +4983,7 @@ impl PacketlyApp {
                                 egui::Pos2::new(sep.left(), sep.top()),
                                 egui::Pos2::new(sep.right(), sep.top()),
                             ],
-                            egui::Stroke::new(1.0, divider_col),
+                            egui::Stroke::new(1.0_f32, divider_col),
                         );
                         ui.add_space(5.0);
 
@@ -4407,7 +5064,7 @@ impl PacketlyApp {
                                                 fr,
                                                 1.0,
                                                 egui::Stroke::new(
-                                                    0.75,
+                                                    0.75_f32,
                                                     srgb_alpha(egui::Color32::BLACK, 0.35),
                                                 ),
                                             );
@@ -4654,7 +5311,7 @@ impl PacketlyApp {
                                         egui::Pos2::new(x, top_y + 2.0),
                                         egui::Pos2::new(x, top_y + avail_h - 2.0),
                                     ],
-                                    egui::Stroke::new(1.0, divider_col),
+                                    egui::Stroke::new(1.0_f32, divider_col),
                                 );
                             }
                         } else {
@@ -4832,7 +5489,7 @@ impl PacketlyApp {
                     ui.add_space(6.0);
                     egui::Frame::none()
                         .fill(inset_fill)
-                        .stroke(egui::Stroke::new(1.0, card_border))
+                        .stroke(egui::Stroke::new(1.0_f32, card_border))
                         .rounding(4.0)
                         .inner_margin(egui::Margin::symmetric(7.0, 2.0))
                         .show(ui, |ui| {
@@ -4878,7 +5535,7 @@ impl PacketlyApp {
                 let kpi_card_frame = || {
                     egui::Frame::none()
                         .fill(t.plot_bg)
-                        .stroke(egui::Stroke::new(1.0, card_border))
+                        .stroke(egui::Stroke::new(1.0_f32, card_border))
                         .rounding(8.0)
                         .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                 };
@@ -5072,7 +5729,7 @@ impl PacketlyApp {
                 let draw_apps_card = |app: &mut PacketlyApp, ui: &mut egui::Ui, w: f32, h: f32| {
                     egui::Frame::none()
                         .fill(t.plot_bg)
-                        .stroke(egui::Stroke::new(1.0, card_border))
+                        .stroke(egui::Stroke::new(1.0_f32, card_border))
                         .rounding(8.0)
                         .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                         .show(ui, |ui| {
@@ -5109,7 +5766,7 @@ impl PacketlyApp {
                                     egui::Pos2::new(sep.left(), sep.top()),
                                     egui::Pos2::new(sep.right(), sep.top()),
                                 ],
-                                egui::Stroke::new(1.0, divider_col),
+                                egui::Stroke::new(1.0_f32, divider_col),
                             );
                             ui.add_space(6.0);
 
@@ -5354,7 +6011,7 @@ impl PacketlyApp {
                 let draw_donut_card = |app: &mut PacketlyApp, ui: &mut egui::Ui, w: f32| {
                     egui::Frame::none()
                         .fill(t.plot_bg)
-                        .stroke(egui::Stroke::new(1.0, card_border))
+                        .stroke(egui::Stroke::new(1.0_f32, card_border))
                         .rounding(8.0)
                         .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                         .show(ui, |ui| {
@@ -5384,7 +6041,7 @@ impl PacketlyApp {
                                     egui::Pos2::new(sep.left(), sep.top()),
                                     egui::Pos2::new(sep.right(), sep.top()),
                                 ],
-                                egui::Stroke::new(1.0, divider_col),
+                                egui::Stroke::new(1.0_f32, divider_col),
                             );
                             ui.add_space(8.0);
 
@@ -5558,7 +6215,7 @@ impl PacketlyApp {
                 let draw_quotas_card = |app: &mut PacketlyApp, ui: &mut egui::Ui, w: f32, min_h: f32| {
                     egui::Frame::none()
                         .fill(t.plot_bg)
-                        .stroke(egui::Stroke::new(1.0, card_border))
+                        .stroke(egui::Stroke::new(1.0_f32, card_border))
                         .rounding(8.0)
                         .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                         .show(ui, |ui| {
@@ -5592,7 +6249,7 @@ impl PacketlyApp {
                                     egui::Pos2::new(sep.left(), sep.top()),
                                     egui::Pos2::new(sep.right(), sep.top()),
                                 ],
-                                egui::Stroke::new(1.0, divider_col),
+                                egui::Stroke::new(1.0_f32, divider_col),
                             );
                             ui.add_space(6.0);
 
@@ -5625,7 +6282,7 @@ impl PacketlyApp {
                                             };
                                             egui::Frame::none()
                                                 .fill(inset_fill)
-                                                .stroke(egui::Stroke::new(1.0, card_border))
+                                                .stroke(egui::Stroke::new(1.0_f32, card_border))
                                                 .rounding(6.0)
                                                 .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                                                 .show(ui, |ui| {
@@ -5755,7 +6412,7 @@ impl PacketlyApp {
                                     egui::Pos2::new(sep2.left(), sep2.top()),
                                     egui::Pos2::new(sep2.right(), sep2.top()),
                                 ],
-                                egui::Stroke::new(1.0, divider_col),
+                                egui::Stroke::new(1.0_f32, divider_col),
                             );
                             ui.add_space(8.0);
 
@@ -6092,7 +6749,7 @@ impl PacketlyApp {
                         frect,
                         15.0,
                         egui::Stroke::new(
-                            1.0,
+                            1.0_f32,
                             if self.alert_filter_open { t.accent } else { t.border },
                         ),
                     );
@@ -6146,7 +6803,7 @@ impl PacketlyApp {
                         rrect,
                         15.0,
                         egui::Stroke::new(
-                            1.0,
+                            1.0_f32,
                             if self.alert_range_open { t.accent } else { t.border },
                         ),
                     );
@@ -6179,7 +6836,7 @@ impl PacketlyApp {
                         egui::Frame::none()
                             .fill(pill_bg)
                             .rounding(15.0)
-                            .stroke(egui::Stroke::new(1.0, t.border))
+                            .stroke(egui::Stroke::new(1.0_f32, t.border))
                             .inner_margin(egui::Margin {
                                 left: 10.0,
                                 right: 8.0,
@@ -6236,7 +6893,7 @@ impl PacketlyApp {
                         let mtext_col = if has_unread { strong_col } else { t.dim };
                         let mp = ui.painter();
                         mp.rect_filled(mrect, 15.0, mfill);
-                        mp.rect_stroke(mrect, 15.0, egui::Stroke::new(1.0, t.border));
+                        mp.rect_stroke(mrect, 15.0, egui::Stroke::new(1.0_f32, t.border));
                         let mg = mp.layout_no_wrap(
                             "Mark all as read".to_string(),
                             egui::FontId::proportional(12.2),
@@ -6309,7 +6966,7 @@ impl PacketlyApp {
                             egui::Frame::none()
                                 .fill(card_bg)
                                 .rounding(8.0)
-                                .stroke(egui::Stroke::new(1.0, t.border))
+                                .stroke(egui::Stroke::new(1.0_f32, t.border))
                                 .inner_margin(egui::Margin::symmetric(28.0, 32.0))
                                 .show(ui, |ui| {
                                     ui.set_min_width((ui.available_width() - 4.0).max(260.0));
@@ -6365,7 +7022,7 @@ impl PacketlyApp {
                             egui::Frame::none()
                                 .fill(card_bg)
                                 .rounding(8.0)
-                                .stroke(egui::Stroke::new(1.0, t.border))
+                                .stroke(egui::Stroke::new(1.0_f32, t.border))
                                 .inner_margin(egui::Margin::same(0.0))
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -6604,6 +7261,7 @@ impl PacketlyApp {
                                                             });
                                                         });
                                                         if let Some(aid) = e.app_id {
+                                                            let is_muted = snap.muted_apps.contains(&aid);
                                                             ui.with_layout(
                                                                 egui::Layout::right_to_left(
                                                                     egui::Align::Center,
@@ -6619,6 +7277,15 @@ impl PacketlyApp {
                                                                             now_i - 86_400,
                                                                             now_i,
                                                                         ));
+                                                                    }
+                                                                    ui.add_space(6.0);
+                                                                    let mute_lbl = if is_muted {
+                                                                        "Unmute alerts"
+                                                                    } else {
+                                                                        "Mute alerts"
+                                                                    };
+                                                                    if ui.button(mute_lbl).clicked() {
+                                                                        let _ = self.tx.send(UiMsg::SetAppMuted(aid, !is_muted));
                                                                     }
                                                                 },
                                                             );
@@ -6668,7 +7335,7 @@ impl PacketlyApp {
                     egui::Frame::none()
                         .fill(menu_bg)
                         .rounding(8.0)
-                        .stroke(egui::Stroke::new(1.0, t.border))
+                        .stroke(egui::Stroke::new(1.0_f32, t.border))
                         .inner_margin(egui::Margin::symmetric(0.0, 6.0))
                         .show(ui, |ui| {
                             ui.set_min_width(236.0);
@@ -6839,7 +7506,7 @@ impl PacketlyApp {
                     egui::Frame::none()
                         .fill(menu_bg)
                         .rounding(8.0)
-                        .stroke(egui::Stroke::new(1.0, t.border))
+                        .stroke(egui::Stroke::new(1.0_f32, t.border))
                         .inner_margin(egui::Margin::symmetric(0.0, 6.0))
                         .show(ui, |ui| {
                             ui.set_min_width(172.0);
@@ -7189,20 +7856,20 @@ fn draw_alert_badge(
         }
         1 => {
             // Crisp vector network-pulse / globe icon
-            painter.circle_stroke(center, 5.8, egui::Stroke::new(1.4, fg));
+            painter.circle_stroke(center, 5.8, egui::Stroke::new(1.4_f32, fg));
             painter.line_segment(
                 [
                     egui::Pos2::new(center.x - 5.6, center.y),
                     egui::Pos2::new(center.x + 5.6, center.y),
                 ],
-                egui::Stroke::new(1.2, fg),
+                egui::Stroke::new(1.2_f32, fg),
             );
             painter.line_segment(
                 [
                     egui::Pos2::new(center.x, center.y - 5.6),
                     egui::Pos2::new(center.x, center.y + 5.6),
                 ],
-                egui::Stroke::new(1.2, fg),
+                egui::Stroke::new(1.2_f32, fg),
             );
         }
         2 | 3 | 4 => {
@@ -7268,11 +7935,11 @@ fn draw_unidentified_proc_icon(painter: &egui::Painter, slot: egui::Rect, dark: 
         )
     };
     painter.rect_filled(r, rounding, bg);
-    painter.rect_stroke(r, rounding, egui::Stroke::new(1.0, border));
+    painter.rect_stroke(r, rounding, egui::Stroke::new(1.0_f32, border));
 
     let c = r.center();
     let rad = s * 0.28;
-    painter.circle_stroke(c, rad, egui::Stroke::new(0.8, ring));
+    painter.circle_stroke(c, rad, egui::Stroke::new(0.8_f32, ring));
 
     // Three satellite endpoints (top, bottom-left, bottom-right)
     let pts = [
@@ -7362,7 +8029,7 @@ fn draw_no_icon_app(painter: &egui::Painter, slot: egui::Rect, dark: bool) {
         stroke,
     );
 
-    painter.rect_stroke(r, rounding, egui::Stroke::new(0.95, border));
+    painter.rect_stroke(r, rounding, egui::Stroke::new(0.95_f32, border));
 }
 
 fn draw_calendar_mini_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
@@ -7370,13 +8037,13 @@ fn draw_calendar_mini_icon(painter: &egui::Painter, rect: egui::Rect, color: egu
         egui::Pos2::new(rect.left(), rect.top() + 1.5),
         rect.max,
     );
-    painter.rect_stroke(r, 1.5, egui::Stroke::new(1.0, color));
+    painter.rect_stroke(r, 1.5, egui::Stroke::new(1.0_f32, color));
     painter.line_segment(
         [
             egui::Pos2::new(r.left(), r.top() + 3.2),
             egui::Pos2::new(r.right(), r.top() + 3.2),
         ],
-        egui::Stroke::new(1.0, color),
+        egui::Stroke::new(1.0_f32, color),
     );
     for dx in [3.2_f32, r.width() - 3.2] {
         painter.line_segment(
@@ -7384,25 +8051,67 @@ fn draw_calendar_mini_icon(painter: &egui::Painter, rect: egui::Rect, color: egu
                 egui::Pos2::new(r.left() + dx, rect.top()),
                 egui::Pos2::new(r.left() + dx, r.top() + 2.0),
             ],
-            egui::Stroke::new(1.1, color),
+            egui::Stroke::new(1.1_f32, color),
         );
     }
 }
 
+fn draw_arrow_v(painter: &egui::Painter, center: egui::Pos2, down: bool, color: egui::Color32) {
+    let s = egui::Stroke::new(1.6_f32, color);
+    let half_h = 5.0_f32;
+    let tip_y = if down { center.y + half_h } else { center.y - half_h };
+    let tail_y = if down { center.y - half_h } else { center.y + half_h };
+    let wing_dy = if down { -3.5_f32 } else { 3.5_f32 };
+    painter.line_segment([egui::Pos2::new(center.x, tail_y), egui::Pos2::new(center.x, tip_y)], s);
+    painter.line_segment(
+        [egui::Pos2::new(center.x - 3.2, tip_y + wing_dy), egui::Pos2::new(center.x, tip_y)],
+        s,
+    );
+    painter.line_segment(
+        [egui::Pos2::new(center.x + 3.2, tip_y + wing_dy), egui::Pos2::new(center.x, tip_y)],
+        s,
+    );
+}
+
+fn draw_bell_plus_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let s = egui::Stroke::new(1.1_f32, color);
+    let brim_y = center.y + 3.0;
+    let dome = [
+        egui::Pos2::new(center.x - 4.2, brim_y),
+        egui::Pos2::new(center.x - 3.2, center.y - 1.2),
+        egui::Pos2::new(center.x - 1.8, center.y - 3.8),
+        egui::Pos2::new(center.x, center.y - 4.4),
+        egui::Pos2::new(center.x + 1.8, center.y - 3.8),
+        egui::Pos2::new(center.x + 3.2, center.y - 1.2),
+        egui::Pos2::new(center.x + 4.2, brim_y),
+    ];
+    painter.add(egui::Shape::line(dome.to_vec(), s));
+    painter.line_segment(
+        [egui::Pos2::new(center.x - 5.2, brim_y), egui::Pos2::new(center.x + 5.2, brim_y)],
+        s,
+    );
+    painter.circle_filled(egui::Pos2::new(center.x, brim_y + 1.8), 1.1_f32, color);
+    // Tiny '+' at top-right shoulder
+    let px = center.x + 5.2;
+    let py = center.y - 3.5;
+    painter.line_segment([egui::Pos2::new(px - 1.8, py), egui::Pos2::new(px + 1.8, py)], s);
+    painter.line_segment([egui::Pos2::new(px, py - 1.8), egui::Pos2::new(px, py + 1.8)], s);
+}
+
 fn draw_search_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
     let c = egui::Pos2::new(center.x - 1.5, center.y - 1.5);
-    painter.circle_stroke(c, 4.2, egui::Stroke::new(1.3, color));
+    painter.circle_stroke(c, 4.2, egui::Stroke::new(1.3_f32, color));
     painter.line_segment(
         [
             egui::Pos2::new(c.x + 3.0, c.y + 3.0),
             egui::Pos2::new(c.x + 6.2, c.y + 6.2),
         ],
-        egui::Stroke::new(1.4, color),
+        egui::Stroke::new(1.4_f32, color),
     );
 }
 
 fn draw_chevron_down(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
-    let s = egui::Stroke::new(1.3, color);
+    let s = egui::Stroke::new(1.3_f32, color);
     painter.line_segment(
         [
             egui::Pos2::new(center.x - 3.5, center.y - 1.5),
@@ -7420,7 +8129,7 @@ fn draw_chevron_down(painter: &egui::Painter, center: egui::Pos2, color: egui::C
 }
 
 fn draw_checkmark(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
-    let s = egui::Stroke::new(1.5, color);
+    let s = egui::Stroke::new(1.5_f32, color);
     painter.line_segment(
         [
             egui::Pos2::new(center.x - 4.0, center.y),
@@ -7468,6 +8177,11 @@ impl eframe::App for PacketlyApp {
                     let _ = self.tx.send(UiMsg::AppDetail(None));
                 } else if has_sel {
                     let _ = self.tx.send(UiMsg::Selection(None));
+                } else if self.is_scrub_zoomed() {
+                    self.scrub_lo = 0.0;
+                    self.scrub_hi = 1.0;
+                    self.scrub_drag = ScrubDrag::None;
+                    let _ = self.tx.send(UiMsg::ScrubRange(None));
                 }
             }
         }
@@ -7546,7 +8260,7 @@ impl PacketlyApp {
         // Fixed centered position & constant dialog size prevent egui's
         // first-frame Align2::CENTER_CENTER layout jump and async-load resize flicker.
         const DLG_W: f32 = 476.0;
-        const DLG_H: f32 = 496.0;
+        const DLG_H: f32 = 524.0;
         let screen = ctx.screen_rect();
         let pos = egui::pos2(
             (screen.center().x - DLG_W * 0.5)
@@ -7565,7 +8279,7 @@ impl PacketlyApp {
                     .fill(t.card)
                     .rounding(8.0)
                     .inner_margin(egui::Margin::symmetric(14.0, 12.0))
-                    .stroke(egui::Stroke::new(1.0, t.border))
+                    .stroke(egui::Stroke::new(1.0_f32, t.border))
                     .show(ui, |ui| {
                         let inner_w = DLG_W - 28.0;
                         let inner_h = DLG_H - 24.0;
@@ -7784,6 +8498,32 @@ impl PacketlyApp {
                                 },
                             );
                         });
+                        {
+                            let ready = flags.notifications_state.is_some();
+                            let mut nv = flags.notifications_state.unwrap_or(false);
+                            let nlabel = if ready {
+                                "Desktop notifications for important alerts"
+                            } else {
+                                "Desktop notifications (checking…)"
+                            };
+                            if ui
+                                .add_enabled(ready, egui::Checkbox::new(&mut nv, nlabel))
+                                .changed()
+                            {
+                                let flags2 = self.flags.clone();
+                                let ctx2 = ctx.clone();
+                                {
+                                    let mut f = flags2.lock().unwrap();
+                                    f.notifications_state = None;
+                                }
+                                std::thread::spawn(move || {
+                                    let st = set_notifications_state(nv);
+                                    let mut f = flags2.lock().unwrap();
+                                    apply_settings_snapshot(&mut f, st);
+                                    ctx2.request_repaint();
+                                });
+                            }
+                        }
                         ui.add_space(6.0);
 
                         // ---- storage ----
@@ -8124,6 +8864,48 @@ fn main() -> eframe::Result {
                             let _ = api_post_empty(&format!("{}/api/events/seen", API));
                             tick = 0;
                         }
+                        UiMsg::SetAppMuted(aid, muted) => {
+                            let body = serde_json::json!({ "appId": aid, "muted": muted });
+                            if let Ok(d) = api_post_json(&format!("{}/api/alerts/mute", API), &body) {
+                                let prev = snap.lock().unwrap().clone();
+                                let mut p2 = (*prev).clone();
+                                if let Some(arr) = d["mutedAppIds"].as_array() {
+                                    p2.muted_apps = arr.iter().filter_map(|v| v.as_i64()).collect();
+                                } else if muted {
+                                    p2.muted_apps.insert(aid);
+                                } else {
+                                    p2.muted_apps.remove(&aid);
+                                }
+                                *snap.lock().unwrap() = Arc::new(p2);
+                                if let Some(ctx) = ui_ctx.lock().unwrap().as_ref() {
+                                    ctx.request_repaint();
+                                }
+                            }
+                            tick = 0;
+                        }
+                        UiMsg::ScrubRange(sr) => {
+                            let prev = snap.lock().unwrap().clone();
+                            let mut p2 = (*prev).clone();
+                            p2.scrub_lanwan = sr.and_then(|(t0, t1)| {
+                                fetch_json(&format!(
+                                    "{}/api/traffic?range=custom&from={}&to={}&group=lan",
+                                    API, t0 as i64, t1 as i64
+                                ))
+                                .ok()
+                                .map(|d| LanWan {
+                                    lan_in: d["lanIn"].as_f64().unwrap_or(0.0),
+                                    lan_out: d["lanOut"].as_f64().unwrap_or(0.0),
+                                    wan_in: d["wanIn"].as_f64().unwrap_or(0.0),
+                                    wan_out: d["wanOut"].as_f64().unwrap_or(0.0),
+                                    live_in_bps: 0.0,
+                                    live_out_bps: 0.0,
+                                })
+                            });
+                            *snap.lock().unwrap() = Arc::new(p2);
+                            if let Some(ctx) = ui_ctx.lock().unwrap().as_ref() {
+                                ctx.request_repaint();
+                            }
+                        }
                         UiMsg::Selection(s) => match s {
                             None => {
                                 sel_data = None;
@@ -8164,6 +8946,8 @@ fn main() -> eframe::Result {
                                     lan_out: d["lanOut"].as_f64().unwrap_or(0.0),
                                     wan_in: d["wanIn"].as_f64().unwrap_or(0.0),
                                     wan_out: d["wanOut"].as_f64().unwrap_or(0.0),
+                                    live_in_bps: 0.0,
+                                    live_out_bps: 0.0,
                                 })
                                 .unwrap_or_default();
                                 // apps with host counts + exact totals for the selected period
@@ -8573,6 +9357,10 @@ fn main() -> eframe::Result {
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0),
                 clock_inst0: std::time::Instant::now(),
+                scrub_lo: 0.0,
+                scrub_hi: 1.0,
+                scrub_drag: ScrubDrag::None,
+                export_note: None,
             }))
         }),
     )
@@ -8629,9 +9417,9 @@ impl PacketlyApp {
     /// bandwidth / name / path / version / publisher plus the app's hosts and
     /// alerts for the selected period.
     fn app_detail_popup(&mut self, ctx: &egui::Context) {
-        let detail = {
+        let (detail, muted_set) = {
             let snap = self.snap.lock().unwrap().clone();
-            snap.app_detail.clone()
+            (snap.app_detail.clone(), snap.muted_apps.clone())
         };
         let Some(d) = detail else { return };
         let t = self.theme();
@@ -8643,7 +9431,7 @@ impl PacketlyApp {
                 egui::Frame::popup(ui.style())
                     .fill(t.card)
                     .rounding(8.0)
-                    .stroke(egui::Stroke::new(1.0, t.border))
+                    .stroke(egui::Stroke::new(1.0_f32, t.border))
                     .show(ui, |ui| {
                         ui.set_min_width(470.0);
                         ui.set_max_width(470.0);
@@ -8662,6 +9450,13 @@ impl PacketlyApp {
                                 |ui| {
                                     if ui.small_button("✕").clicked() {
                                         let _ = self.tx.send(UiMsg::AppDetail(None));
+                                    }
+                                    if d.app_id > 0 {
+                                        let is_muted = muted_set.contains(&d.app_id);
+                                        let m_lbl = if is_muted { "Unmute alerts" } else { "Mute alerts" };
+                                        if ui.small_button(m_lbl).clicked() {
+                                            let _ = self.tx.send(UiMsg::SetAppMuted(d.app_id, !is_muted));
+                                        }
                                     }
                                 },
                             );
@@ -8978,5 +9773,44 @@ mod tests {
         for code in ["GB", "UK", "NO", "EE", "LT", "LV", "LU"] {
             assert!(flag_known(code), "missing flag for {}", code);
         }
+    }
+
+    #[test]
+    fn scrub_drag_clamps_span_and_pans_cleanly() {
+        let (lo, hi) = apply_scrub_drag(0.0, 1.0, ScrubDrag::Left, 0.999);
+        assert!(lo <= 0.9801 && hi == 1.0, "left handle preserves min span");
+        let (lo2, hi2) = apply_scrub_drag(0.2, 0.4, ScrubDrag::Pan { anchor_frac: 0.3, orig_lo: 0.2, orig_hi: 0.4 }, 0.95);
+        assert!((hi2 - lo2 - 0.2).abs() < 1e-6 && hi2 == 1.0, "pan clamps at right edge keeping span");
+    }
+
+    #[test]
+    fn csv_and_json_export_escape_and_format() {
+        assert_eq!(csv_escape("plain"), "plain");
+        assert_eq!(csv_escape("a,\"b\""), "\"a,\"\"b\"\"\"");
+        let csv = export_traffic_csv(
+            "3h",
+            &[AppRow {
+                id: 1,
+                name: "Demo, Inc".into(),
+                icon: None,
+                in_bytes: 1200.0,
+                out_bytes: 300.0,
+            }],
+            &[],
+        );
+        assert!(csv.contains("\"Demo, Inc\",,1200,300,1500"));
+        let json = export_usage_json(
+            "Today",
+            &[UsageAppRow {
+                id: 7,
+                name: "Browser".into(),
+                in_bytes: 400.0,
+                out_bytes: 100.0,
+                total_bytes: 500.0,
+            }],
+            500.0,
+        );
+        assert!(json.contains("\"totalBytes\": 500"));
+        assert!(json.contains("\"name\": \"Browser\""));
     }
 }

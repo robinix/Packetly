@@ -2,6 +2,30 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.10.0 — Redesigned Summary Bar & Timeline Scrubber, CSV/JSON Export, Per-App Alert Mute & Desktop Notifications
+
+### User-facing changes
+- **Exact two-row Bottom Summary Bar & Interactive Timeline Scrubber (`packetly-ui`):**
+  - **Row 1 — Stats, 180° Semicircle Arc & Dual-Color WAN/LAN Bars:**
+    - Right-aligned Download total + live rate (`0 B/s` when idle, live throughput when active, or slice average when zoomed/selected) paired with download arrow `↓`.
+    - Center 180° flat-bottom semicircle arc gauge proportioned between Download and Upload, enclosing a clickable bell+ icon (jumps to Alerts) and combined total.
+    - Left-aligned Upload total + live rate paired with upload arrow `↑`, vertical divider, and full-width stacked `WAN` / `LAN` rows with proportional dual-color Download+Upload split bars.
+  - **Row 2 — Overview Minimap & Draggable Scrubber Rail:**
+    - Full-width overview minimap with smoothed Download/Upload silhouettes, inline time ticks along the bottom strip, and interactive amber/orange alert pins with hover tooltips.
+    - Draggable left/right circular range-scrubber handles (`●━━━●`) with dimmed outer shading, vertical boundary hairlines, middle-drag panning when zoomed, and double-click (or `Esc`) reset.
+- **CSV / JSON Export:** Added an **Export** menu (`CSV` / `JSON`) to both **Traffic** and **Usage** toolbars saving active window snapshots cleanly into `%USERPROFILE%\Downloads`.
+- **Per-app alert mute & desktop tray notifications:**
+  - Added **Mute alerts / Unmute alerts** buttons in Alert row details and the App Detail popup (`GET /api/alerts/muted`, `POST /api/alerts/mute`), persisted in SQLite (`muted_apps`).
+  - Added opt-in **Desktop notifications for important alerts** in Settings (`notifications` in `/api/settings`) triggering rate-limited Windows tray balloon notifications via `TrayController`.
+- **Web preview & Rust hygiene:** Synced `web/` preview bottom panel parity and eliminated all `float_literal_f32_fallback` compiler warnings in `packetly-ui/src/main.rs`.
+
+### Local agent & AI Studio handoff notes
+- **API additions (backward-compatible, token-protected except `/api/status`):**
+  - `GET /api/status` reports `"version": "1.10.0"`.
+  - `GET /api/traffic?...&group=lan` also returns `liveInBps` and `liveOutBps` from the latest closed second.
+  - `GET/POST /api/settings` now include optional `notifications` bool (`notify_enabled`).
+  - Added `GET /api/alerts/muted` (`{ mutedAppIds }`) and `POST /api/alerts/mute` (`{ appId, muted }`).
+
 ## v1.9.0 — Private Multi-Provider ETW, SQLite WAL Reader Pool, Offline GeoIP MMDB & Storage Controls
 
 ### User-facing changes

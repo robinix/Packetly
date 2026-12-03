@@ -530,7 +530,8 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
             if (removed.Count > 0) registry.InvalidatePaths(removed);
         }
     });
-    var alerts = new AlertEngine(db);
+    TrayController? trayRef = null;
+    var alerts = new AlertEngine(db, (title, body) => trayRef?.ShowNotification(title, body));
     var geoip = new GeoIpJob(db);
     db.AppCreated += (id, path) =>
     {
@@ -819,6 +820,7 @@ async Task<int> RunServeAsync(string dbPath, string mode, int port, bool elevate
         () => OpenDashboard(port),
         () => { cts.Cancel(); app.Lifetime.StopApplication(); },
         TogglePause);
+    trayRef = tray;
 
     Log($"API listening on http://127.0.0.1:{port}/");
 

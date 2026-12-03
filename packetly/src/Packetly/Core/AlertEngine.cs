@@ -44,9 +44,15 @@ internal sealed class AlertEngine
 {
     private static readonly (double Ratio, int Type)[] Thresholds = { (0.75, Db.EvQuota75), (0.9, Db.EvQuota90), (1.0, Db.EvQuota100) };
     private readonly Db _db;
+    private readonly Action<string, string>? _notify;
     private long _lastAppScanUtc;
+    private long _lastNotifyUtc;
 
-    public AlertEngine(Db db) => _db = db;
+    public AlertEngine(Db db, Action<string, string>? notify = null)
+    {
+        _db = db;
+        _notify = notify;
+    }
 
     public void RunCycle(long nowUtc)
     {
@@ -67,6 +73,7 @@ internal sealed class AlertEngine
         foreach (var (appId, period, limit) in quotas)
         {
             if (limit <= 0) continue;
+            if (appId != null && _db.IsAppMuted(appId.Value)) continue;
             if (!usageCache.TryGetValue(period, out var entry))
             {
                 var start = Periods.StartUtc(period);
@@ -87,6 +94,8 @@ internal sealed class AlertEngine
                 if (_db.EventExistsSince(type, appId, entry.Start, period)) continue;
                 var data = JsonSerializer.Serialize(new { period, threshold = (int)(ratio * 100), used, limit });
                 _db.AddEvent(nowUtc, type, appId, data);
+                var label = appId == null ? "All apps" : (_db.GetAppName((int)appId.Value) ?? $"app {appId}");
+                MaybeNotify("Packetly quota alert", $"{label} reached {(int)(ratio * 100)}% of its {period} quota.", nowUtc);
             }
         }
     }
@@ -117,42 +126,49 @@ internal sealed class AlertEngine
                 && !string.IsNullOrEmpty(curPub)
                 && !string.Equals(oldPub, curPub, StringComparison.OrdinalIgnoreCase);
 
-            if (versionChanged)
+            bool muted = _db.IsAppMuted(id);
+            if (!muted)
             {
-                var data = JsonSerializer.Serialize(new
+                if (versionChanged)
                 {
-                    path,
-                    name = displayName,
-                    oldVersion = oldVer,
-                    newVersion = curVer,
-                    publisher = curPub ?? oldPub,
-                });
-                _db.AddEvent(nowUtc, Db.EvAppVersionChanged, id, data);
-            }
-            else if (binaryChanged)
-            {
-                var data = JsonSerializer.Serialize(new
+                    var data = JsonSerializer.Serialize(new
+                    {
+                        path,
+                        name = displayName,
+                        oldVersion = oldVer,
+                        newVersion = curVer,
+                        publisher = curPub ?? oldPub,
+                    });
+                    _db.AddEvent(nowUtc, Db.EvAppVersionChanged, id, data);
+                    MaybeNotify($"{displayName} updated", $"Version changed {oldVer} -> {curVer}.", nowUtc);
+                }
+                else if (binaryChanged)
                 {
-                    path,
-                    name = displayName,
-                    version = curVer ?? oldVer,
-                    oldSize,
-                    newSize = curSize,
-                    publisher = curPub ?? oldPub,
-                });
-                _db.AddEvent(nowUtc, Db.EvAppExeChanged, id, data);
-            }
+                    var data = JsonSerializer.Serialize(new
+                    {
+                        path,
+                        name = displayName,
+                        version = curVer ?? oldVer,
+                        oldSize,
+                        newSize = curSize,
+                        publisher = curPub ?? oldPub,
+                    });
+                    _db.AddEvent(nowUtc, Db.EvAppExeChanged, id, data);
+                    MaybeNotify($"{displayName} modified", "Executable binary changed on disk.", nowUtc);
+                }
 
-            if (publisherChanged)
-            {
-                var data = JsonSerializer.Serialize(new
+                if (publisherChanged)
                 {
-                    path,
-                    name = displayName,
-                    oldPublisher = oldPub,
-                    newPublisher = curPub,
-                });
-                _db.AddEvent(nowUtc, Db.EvAppPublisherChanged, id, data);
+                    var data = JsonSerializer.Serialize(new
+                    {
+                        path,
+                        name = displayName,
+                        oldPublisher = oldPub,
+                        newPublisher = curPub,
+                    });
+                    _db.AddEvent(nowUtc, Db.EvAppPublisherChanged, id, data);
+                    MaybeNotify($"{displayName} publisher changed", $"{oldPub} -> {curPub}.", nowUtc);
+                }
             }
 
             if (versionChanged || binaryChanged || publisherChanged
@@ -185,7 +201,19 @@ internal sealed class AlertEngine
             version,
             publisher,
         });
-        _db.AddEvent(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Db.EvNewApp, appId, data);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        _db.AddEvent(now, Db.EvNewApp, appId, data);
+        if (!HostGrouping.IsPseudoPath(path))
+            MaybeNotify($"New app: {HostGrouping.AppDisplayName(path)}", "Accessed the network for the first time.", now);
+    }
+
+    private void MaybeNotify(string title, string body, long nowUtc)
+    {
+        if (_notify == null || _db.GetMetaLong("notify_enabled", 0) != 1) return;
+        var prev = Interlocked.Read(ref _lastNotifyUtc);
+        if (nowUtc - prev < 10) return;
+        if (Interlocked.CompareExchange(ref _lastNotifyUtc, nowUtc, prev) == prev)
+            _notify(title, body);
     }
 
     private static (string? Version, string? Publisher, long FileSize, long FileMtime)? ReadExeMeta(string path)
