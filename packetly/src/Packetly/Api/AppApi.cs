@@ -64,7 +64,7 @@ internal static class AppApi
             return new
             {
                 app = "packetly",
-                version = "1.10.0",
+                version = "1.10.1",
                 now,
                 startedAt = svc.StartedAt,
                 uptimeSeconds = now - svc.StartedAt,

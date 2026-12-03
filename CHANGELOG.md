@@ -2,6 +2,12 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.10.1 — Semicircle Total Fit & Smooth Continuous Minimap Scrolling
+
+### User-facing changes
+- **Fixed semicircle arc total collision (`packetly-ui`):** Enlarged the center 180° gauge (`r = 35 px`), computed fitted typography and bell+ vertical spacing (`compute_arc_label_layout`), and measured rendered glyph width so totals like `12.29 MB` or `999.99 GB` sit centered cleanly inside the arc without touching either stroke tip.
+- **Smooth continuous right-to-left minimap motion (`packetly-ui` & `web/`):** Unified `advance_live_anim` and `compute_live_viewport` across the main Traffic Monitor chart and bottom overview minimap (plus inline time ticks and orange alert pins), with `clip_and_scale` boundary interpolation and eased Y-scaling so the minimap glides smoothly right-to-left at 60 FPS in exact lockstep with the main chart instead of snapping every second.
+
 ## v1.10.0 — Redesigned Summary Bar & Timeline Scrubber, CSV/JSON Export, Per-App Alert Mute & Desktop Notifications
 
 ### User-facing changes

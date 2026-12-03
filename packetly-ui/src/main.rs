@@ -764,6 +764,69 @@ fn apply_scrub_drag(lo: f64, hi: f64, drag: ScrubDrag, frac: f64) -> (f64, f64) 
     }
 }
 
+fn project_mini_x(ts: f64, x0: f64, x1: f64, left: f32, width: f32) -> f32 {
+    let span = (x1 - x0).max(1e-6);
+    left + (((ts - x0) / span) as f32) * width
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveViewport {
+    x0: f64,
+    x1: f64,
+    live_ceil: f64,
+    vis_span: f64,
+}
+
+fn compute_live_viewport(
+    p_x0: f64,
+    p_x1: f64,
+    bucket: f64,
+    is_live_5m: bool,
+    wall_now: f64,
+) -> LiveViewport {
+    let span_full = (p_x1 - p_x0).max(bucket);
+    let (live_delay, live_ceil, vis_span) = if is_live_5m && span_full > 20.0 {
+        (
+            7.0,
+            (p_x1 - 2.0).max(p_x0 + bucket),
+            (span_full - 15.0).clamp(1.0, 285.0),
+        )
+    } else {
+        (0.0, p_x1, span_full)
+    };
+    let min_x1 = (p_x0 + bucket).min(live_ceil);
+    let x1 = (wall_now - live_delay).clamp(min_x1, live_ceil);
+    let x0 = (x1 - vis_span).max(p_x0);
+    LiveViewport {
+        x0,
+        x1,
+        live_ceil,
+        vis_span,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArcLabelLayout {
+    font_size: f32,
+    max_text_w: f32,
+    bell_offset_y: f32,
+    total_offset_y: f32,
+}
+
+fn compute_arc_label_layout(arc_r: f32, stroke_w: f32, label: &str) -> ArcLabelLayout {
+    let inner_r = (arc_r - stroke_w * 0.5).max(8.0_f32);
+    let max_text_w = (2.0_f32 * inner_r - 8.0_f32).max(16.0_f32);
+    let chars = label.chars().count().max(1) as f32;
+    let fit_size = (max_text_w / (chars * 0.56_f32)) * 0.95_f32;
+    let font_size = fit_size.clamp(8.5_f32, 12.0_f32);
+    ArcLabelLayout {
+        font_size,
+        max_text_w,
+        bell_offset_y: -(arc_r * 0.50_f32),
+        total_offset_y: -1.5_f32,
+    }
+}
+
 fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -2922,6 +2985,8 @@ struct PacketlyApp {
     flags: Arc<Mutex<UiFlags>>,
     // Smooth VSync viewport scroll & scale animation state
     anim_x1: f64,
+    base_x0: f64,
+    base_x1: f64,
     anim_y_top: f64,
     anim_k: f64,
     anim_last: Option<std::time::Instant>,
@@ -3390,7 +3455,10 @@ impl PacketlyApp {
                     }
                     cache.mini.as_ref().unwrap().2.clone()
                 });
-                if let Some(ref mini_series) = mini_series_opt {
+                if self.base_x1 > self.base_x0 {
+                    mx0 = self.base_x0;
+                    mx1 = self.base_x1;
+                } else if let Some(ref mini_series) = mini_series_opt {
                     for pts in mini_series.iter() {
                         if let (Some(a), Some(b)) = (pts.first(), pts.last()) {
                             mx0 = mx0.min(a[0]);
@@ -3467,12 +3535,12 @@ impl PacketlyApp {
                 let full_w = ui.available_width().max(240.0);
 
                 // ---- ROW 1: Download stats | ↓ | Semicircle Arc Gauge (bell+ & total) | ↑ | Upload stats | Divider | WAN & LAN split bars ----
-                let (r1, _) = ui.allocate_exact_size(egui::vec2(full_w, 54.0), egui::Sense::hover());
+                let (r1, _) = ui.allocate_exact_size(egui::vec2(full_w, 62.0), egui::Sense::hover());
                 let p = ui.painter();
 
                 let val_w = 78.0_f32;
                 let arrow_w = 18.0_f32;
-                let arc_box_w = 76.0_f32;
+                let arc_box_w = 90.0_f32;
                 let x_down = r1.left();
                 let x_arr_d = x_down + val_w + 4.0;
                 let x_arc = x_arr_d + arrow_w + 6.0;
@@ -3516,8 +3584,11 @@ impl PacketlyApp {
                 );
                 let arc_cx = arc_rect.center().x;
                 let arc_cy = arc_rect.bottom() - 8.0;
-                let arc_r = 28.0_f32;
+                let arc_r = 35.0_f32;
+                let arc_stroke_w = 4.2_f32;
                 let grand_io = total_in + total_out;
+                let total_lbl = fmt_b(grand_io);
+                let arc_layout = compute_arc_label_layout(arc_r, arc_stroke_w, &total_lbl);
                 let segs = 40usize;
                 if grand_io > 0.0 {
                     let frac = (total_in / grand_io).clamp(0.0, 1.0) as f32;
@@ -3535,10 +3606,10 @@ impl PacketlyApp {
                         }
                     }
                     if left_pts.len() >= 2 {
-                        p.add(egui::Shape::line(left_pts, egui::Stroke::new(4.5_f32, t.in_c)));
+                        p.add(egui::Shape::line(left_pts, egui::Stroke::new(arc_stroke_w, t.in_c)));
                     }
                     if right_pts.len() >= 2 {
-                        p.add(egui::Shape::line(right_pts, egui::Stroke::new(4.5_f32, t.out_c)));
+                        p.add(egui::Shape::line(right_pts, egui::Stroke::new(arc_stroke_w, t.out_c)));
                     }
                 } else {
                     let mut track = Vec::with_capacity(segs + 1);
@@ -3546,11 +3617,11 @@ impl PacketlyApp {
                         let a = -std::f32::consts::PI + std::f32::consts::PI * (i as f32 / segs as f32);
                         track.push(egui::Pos2::new(arc_cx + arc_r * a.cos(), arc_cy + arc_r * a.sin()));
                     }
-                    p.add(egui::Shape::line(track, egui::Stroke::new(4.5_f32, t.card2)));
+                    p.add(egui::Shape::line(track, egui::Stroke::new(arc_stroke_w, t.card2)));
                 }
 
                 // Bell+ icon inside semicircle (click jumps to Alerts) + bold combined total below it
-                let bell_center = egui::Pos2::new(arc_cx, arc_cy - 17.5);
+                let bell_center = egui::Pos2::new(arc_cx, arc_cy + arc_layout.bell_offset_y);
                 let bell_hit = egui::Rect::from_center_size(bell_center, egui::vec2(22.0, 18.0));
                 let bell_resp = ui.interact(
                     bell_hit,
@@ -3574,13 +3645,20 @@ impl PacketlyApp {
                 };
                 bell_resp.on_hover_text(unread_tip);
 
-                p.text(
-                    egui::Pos2::new(arc_cx, arc_cy - 1.0),
-                    egui::Align2::CENTER_CENTER,
-                    fmt_b(grand_io),
-                    egui::FontId::proportional(13.5),
+                let mut total_galley = p.layout_no_wrap(
+                    total_lbl.clone(),
+                    egui::FontId::proportional(arc_layout.font_size),
                     t.text,
                 );
+                if total_galley.size().x > arc_layout.max_text_w && total_galley.size().x > 0.0 {
+                    let shrunk = (arc_layout.font_size * (arc_layout.max_text_w / total_galley.size().x) * 0.96_f32).max(8.0_f32);
+                    total_galley = p.layout_no_wrap(total_lbl, egui::FontId::proportional(shrunk), t.text);
+                }
+                let total_pos = egui::Pos2::new(
+                    arc_cx - total_galley.size().x * 0.5,
+                    arc_cy + arc_layout.total_offset_y - total_galley.size().y * 0.5,
+                );
+                p.galley(total_pos, total_galley, t.text);
 
                 // Crisp painted upload arrow ↑
                 draw_arrow_v(p, egui::Pos2::new(x_arr_u + arrow_w * 0.5, cy_row), false, t.out_c);
@@ -3726,20 +3804,29 @@ impl PacketlyApp {
                     if mx1 > mx0 {
                         let mspan_x = (mx1 - mx0).max(1e-6);
                         let mut my_max = 1.0_f64;
-                        for pts in mini_series.iter() {
-                            for pt in pts {
-                                my_max = my_max.max(pt[1]);
-                            }
-                        }
-                        let my_top = my_max * 1.12;
+                        let clipped_mini: Vec<Vec<[f64; 2]>> = mini_series
+                            .iter()
+                            .map(|pts| {
+                                let cpts = clip_and_scale(pts, mx0, mx1, 1.0, f64::INFINITY);
+                                for pt in &cpts {
+                                    my_max = my_max.max(pt[1]);
+                                }
+                                cpts
+                            })
+                            .collect();
+                        let my_top = if self.anim_y_top > 0.0 {
+                            self.anim_y_top.max(1024.0)
+                        } else {
+                            my_max * 1.12
+                        };
                         let mini_colors = [t.out_c, t.in_c];
                         let (ma_top, ma_bot) = if dark_theme { (0.30, 0.06) } else { (0.38, 0.12) };
-                        let mini_screen: Vec<Vec<egui::Pos2>> = mini_series
+                        let mini_screen: Vec<Vec<egui::Pos2>> = clipped_mini
                             .iter()
                             .map(|pts| {
                                 pts.iter()
                                     .map(|pt| {
-                                        let x = mrect.left() + (((pt[0] - mx0) / mspan_x) as f32) * mw;
+                                        let x = project_mini_x(pt[0], mx0, mx1, mrect.left(), mw);
                                         let y = mbase - (((pt[1].min(my_top)) / my_top) as f32) * mh;
                                         egui::Pos2::new(x, y)
                                     })
@@ -3766,7 +3853,7 @@ impl PacketlyApp {
                         let ticks = time_ticks(mx0, mx1, step);
                         let mut last_lbl_x = f32::NEG_INFINITY;
                         for ts in ticks {
-                            let tx = mrect.left() + (((ts - mx0) / mspan_x) as f32) * mw;
+                            let tx = project_mini_x(ts, mx0, mx1, mrect.left(), mw);
                             if tx - last_lbl_x >= 56.0 && tx > mrect.left() + 24.0 && tx < mrect.right() - 24.0 {
                                 mpainter.line_segment(
                                     [
@@ -3795,7 +3882,7 @@ impl PacketlyApp {
                             if alert_is_log(ev) || ev.ts < mx0 || ev.ts > mx1 {
                                 continue;
                             }
-                            let px = mrect.left() + (((ev.ts - mx0) / mspan_x) as f32) * mw;
+                            let px = project_mini_x(ev.ts, mx0, mx1, mrect.left(), mw);
                             let py = (mbase - 11.0).max(mtop + 5.0);
                             mpainter.line_segment(
                                 [egui::Pos2::new(px, py + 2.5), egui::Pos2::new(px, mbase - 1.0)],
@@ -4075,7 +4162,7 @@ impl PacketlyApp {
                                 // volume while normalizing peak height to the exact raw
                                 // display-bucket peak on the Y-axis.
                                 let r = if p.bucket <= 1.5 { 2usize } else { 1usize };
-                                let (rendered, target_k) = {
+                                let (rendered, _target_k) = {
                                     let mut cache = self.cache.lock().unwrap();
                                     let stale = cache.rendered.as_ref().map_or(true, |rd| {
                                         rd.ver != ver.unwrap_or(0) || rd.r != r
@@ -4130,117 +4217,17 @@ impl PacketlyApp {
                                     self.scale_cap
                                 };
 
-                                // ---- VSync continuous viewport glide & gentle Y-scale easing ----
-                                let now_inst = std::time::Instant::now();
-                                let dt = self
-                                    .anim_last
-                                    .map(|prev| {
-                                        now_inst.duration_since(prev).as_secs_f64().clamp(0.0, 0.05)
-                                    })
-                                    .unwrap_or(0.0);
-                                self.anim_last = Some(now_inst);
-
-                                let sel_key = self.sel.query();
-                                let is_live_5m = matches!(self.sel, RangeSel::Preset(Range::M5));
-                                let is_custom = matches!(self.sel, RangeSel::Custom(_, _));
-                                let is_paused = snap.sel.is_some()
-                                    || self.sel_drag.is_some()
-                                    || self.is_scrub_zoomed()
-                                    || self.scrub_drag != ScrubDrag::None;
-                                let span_full = (p.x1 - p.x0).max(p.bucket);
-
-                                let mut wall_now =
-                                    self.clock_unix0 + self.clock_inst0.elapsed().as_secs_f64();
-                                // Re-anchor monotonic clock only after sleep/hibernate or OS clock jump
-                                if is_live_5m && (wall_now - p.x1).abs() > 8.0 {
-                                    self.clock_unix0 = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs_f64())
-                                        .unwrap_or(p.x1);
-                                    self.clock_inst0 = now_inst;
-                                    wall_now = self.clock_unix0;
-                                }
-
-                                // On 5m, TrafficWriter flushes closed seconds up to now-2 reliably,
-                                // and the 3-pass box filter (r=2,1,1 => 4s) + Catmull-Rom (+1s)
-                                // reaches 5s right of view_x1. Trailing continuous wall_now by 7.0s
-                                // keeps every visible pixel 100% inside already-closed flushed data:
-                                // exact 1.000x real-time scroll, zero speed surges, zero right-edge jumps.
-                                let live_delay = if is_live_5m && span_full > 20.0 {
-                                    7.0
-                                } else {
-                                    0.0
-                                };
-                                let live_ceil = if is_live_5m && span_full > 20.0 {
-                                    (p.x1 - 2.0).max(p.x0 + p.bucket)
+                                // Reuse frame-locked VSync continuous viewport glide from advance_live_anim
+                                let base_x1 = if self.base_x1 > self.base_x0 {
+                                    self.base_x1
                                 } else {
                                     p.x1
                                 };
-                                let vis_span = if is_live_5m && span_full > 20.0 {
-                                    (span_full - 15.0).clamp(1.0, 285.0)
+                                let base_x0 = if self.base_x1 > self.base_x0 {
+                                    self.base_x0
                                 } else {
-                                    span_full
+                                    p.x0
                                 };
-                                let min_x1 = (p.x0 + p.bucket).min(live_ceil);
-                                let ideal_live_x1 =
-                                    (wall_now - live_delay).clamp(min_x1, live_ceil);
-                                let range_changed = sel_key != self.anim_sel_key
-                                    || self.anim_x1 < p.x0
-                                    || self.anim_x1 > p.x1 + p.bucket * 4.0;
-
-                                let mut need_repaint = false;
-                                if range_changed {
-                                    self.anim_sel_key = sel_key;
-                                    self.scrub_lo = 0.0;
-                                    self.scrub_hi = 1.0;
-                                    self.scrub_drag = ScrubDrag::None;
-                                    self.anim_x1 = if is_live_5m && span_full > 20.0 {
-                                        ideal_live_x1
-                                    } else {
-                                        p.x1
-                                    };
-                                    self.anim_y_top = target_y_top;
-                                    self.anim_k = target_k;
-                                } else if !is_paused {
-                                    if is_live_5m && span_full > 20.0 {
-                                        // Pure monotonic 1.000x clock — zero servo, zero rubberbanding
-                                        self.anim_x1 = ideal_live_x1;
-                                        need_repaint = true;
-                                    } else if !is_custom {
-                                        let diff_x = p.x1 - self.anim_x1;
-                                        if diff_x.abs() > 0.05 {
-                                            let ease = 1.0 - (-dt * 5.0).exp();
-                                            self.anim_x1 += diff_x * ease;
-                                            need_repaint = true;
-                                        } else {
-                                            self.anim_x1 = p.x1;
-                                        }
-                                    } else {
-                                        self.anim_x1 = p.x1;
-                                    }
-
-                                    let ease_y = 1.0 - (-dt * 4.5).exp();
-                                    if (target_y_top - self.anim_y_top).abs()
-                                        > target_y_top * 0.002
-                                    {
-                                        self.anim_y_top +=
-                                            (target_y_top - self.anim_y_top) * ease_y;
-                                        need_repaint = true;
-                                    } else {
-                                        self.anim_y_top = target_y_top;
-                                    }
-                                    if (target_k - self.anim_k).abs()
-                                        > target_k.max(1.0) * 0.002
-                                    {
-                                        self.anim_k += (target_k - self.anim_k) * ease_y;
-                                        need_repaint = true;
-                                    } else {
-                                        self.anim_k = target_k;
-                                    }
-                                }
-
-                                let base_x1 = self.anim_x1.clamp(min_x1, live_ceil);
-                                let base_x0 = (base_x1 - vis_span).max(p.x0);
                                 let base_span = (base_x1 - base_x0).max(p.bucket);
                                 let (view_x0, view_x1) = if self.is_scrub_zoomed()
                                     || self.scrub_drag != ScrubDrag::None
@@ -4254,9 +4241,6 @@ impl PacketlyApp {
                                 let y_top = self.anim_y_top.max(1024.0);
                                 let y_step = nice_step(target_y_top / 8.0);
                                 let cur_k = self.anim_k;
-                                if need_repaint {
-                                    ctx.request_repaint();
-                                }
 
                                 let visible_series: Vec<Vec<[f64; 2]>> = rendered
                                     .iter()
@@ -8187,6 +8171,7 @@ impl eframe::App for PacketlyApp {
         }
         let t = self.theme();
         Self::apply_visuals(ctx, &t);
+        self.advance_live_anim(ctx, &t);
         self.nav(ctx);
         match self.tab {
             Tab::Graph => {
@@ -8213,6 +8198,171 @@ impl eframe::App for PacketlyApp {
 }
 
 impl PacketlyApp {
+    fn advance_live_anim(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !matches!(self.tab, Tab::Graph | Tab::Traffic) {
+            return;
+        }
+        let snap = self.snap.lock().unwrap().clone();
+        let Some(ref tr) = snap.traffic else {
+            return;
+        };
+        let ver = traffic_ver(tr);
+        let (p, rendered, target_k) = {
+            let mut cache = self.cache.lock().unwrap();
+            if ver != cache.version || cache.theme != self.theme_kind {
+                let pv = pivot(tr, t.in_c, t.out_c);
+                cache.version = ver;
+                cache.theme = self.theme_kind;
+                cache.pivot = if pv.series.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(pv))
+                };
+                cache.rendered = None;
+            }
+            let Some(pv) = cache.pivot.clone() else {
+                return;
+            };
+            let r = if pv.bucket <= 1.5 { 2usize } else { 1usize };
+            let stale = cache
+                .rendered
+                .as_ref()
+                .map_or(true, |rd| rd.ver != ver || rd.r != r);
+            if stale {
+                let series_pts: Vec<Vec<[f64; 2]>> = pv
+                    .series
+                    .iter()
+                    .map(|s| {
+                        let pass1 = moving_avg(&s.points, r);
+                        let pass2 = moving_avg(&pass1, 1);
+                        let pass3 = moving_avg(&pass2, 1);
+                        smooth(&pass3, 1400)
+                    })
+                    .collect();
+                let tail_cut = if pv.bucket <= 1.5 && pv.n > 6 {
+                    pv.x1 - 2.0
+                } else {
+                    f64::INFINITY
+                };
+                let mut rendered_max = 0.0_f64;
+                for pts in &series_pts {
+                    for pt in pts {
+                        if pt[0] <= tail_cut {
+                            rendered_max = rendered_max.max(pt[1]);
+                        }
+                    }
+                }
+                let tk = if rendered_max > 0.0 && pv.y_max > 0.0 {
+                    pv.y_max / rendered_max
+                } else {
+                    1.0
+                };
+                cache.rendered = Some(Rendered {
+                    ver,
+                    r,
+                    target_k: tk,
+                    series: Arc::new(series_pts),
+                });
+            }
+            let rd = cache.rendered.as_ref().unwrap();
+            (pv.clone(), rd.series.clone(), rd.target_k)
+        };
+        let _ = rendered;
+
+        let target_y_top = if self.auto_scale {
+            let target = (p.y_max * 1.25).max(1000.0);
+            let st = nice_step(target / 8.0);
+            (target / st).ceil() * st
+        } else {
+            self.scale_cap
+        };
+
+        let now_inst = std::time::Instant::now();
+        let dt = self
+            .anim_last
+            .map(|prev| now_inst.duration_since(prev).as_secs_f64().clamp(0.0, 0.05))
+            .unwrap_or(0.0);
+        self.anim_last = Some(now_inst);
+
+        let sel_key = self.sel.query();
+        let is_live_5m = matches!(self.sel, RangeSel::Preset(Range::M5));
+        let is_custom = matches!(self.sel, RangeSel::Custom(_, _));
+        let is_paused = snap.sel.is_some()
+            || self.sel_drag.is_some()
+            || (self.tab == Tab::Graph
+                && (self.is_scrub_zoomed() || self.scrub_drag != ScrubDrag::None));
+        let span_full = (p.x1 - p.x0).max(p.bucket);
+
+        let mut wall_now = self.clock_unix0 + self.clock_inst0.elapsed().as_secs_f64();
+        if is_live_5m && (wall_now - p.x1).abs() > 8.0 {
+            self.clock_unix0 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(p.x1);
+            self.clock_inst0 = now_inst;
+            wall_now = self.clock_unix0;
+        }
+
+        let vp = compute_live_viewport(p.x0, p.x1, p.bucket, is_live_5m, wall_now);
+        let min_x1 = (p.x0 + p.bucket).min(vp.live_ceil);
+        let range_changed = sel_key != self.anim_sel_key
+            || self.anim_x1 < p.x0
+            || self.anim_x1 > p.x1 + p.bucket * 4.0;
+
+        let mut need_repaint = false;
+        if range_changed {
+            self.anim_sel_key = sel_key;
+            self.scrub_lo = 0.0;
+            self.scrub_hi = 1.0;
+            self.scrub_drag = ScrubDrag::None;
+            self.anim_x1 = if is_live_5m && span_full > 20.0 {
+                vp.x1
+            } else {
+                p.x1
+            };
+            self.anim_y_top = target_y_top;
+            self.anim_k = target_k;
+        } else if !is_paused {
+            if is_live_5m && span_full > 20.0 {
+                self.anim_x1 = vp.x1;
+                need_repaint = true;
+            } else if !is_custom {
+                let diff_x = p.x1 - self.anim_x1;
+                if diff_x.abs() > 0.05 {
+                    let ease = 1.0 - (-dt * 5.0).exp();
+                    self.anim_x1 += diff_x * ease;
+                    need_repaint = true;
+                } else {
+                    self.anim_x1 = p.x1;
+                }
+            } else {
+                self.anim_x1 = p.x1;
+            }
+
+            let ease_y = 1.0 - (-dt * 4.5).exp();
+            if (target_y_top - self.anim_y_top).abs() > target_y_top * 0.002 {
+                self.anim_y_top += (target_y_top - self.anim_y_top) * ease_y;
+                need_repaint = true;
+            } else {
+                self.anim_y_top = target_y_top;
+            }
+            if (target_k - self.anim_k).abs() > target_k.max(1.0) * 0.002 {
+                self.anim_k += (target_k - self.anim_k) * ease_y;
+                need_repaint = true;
+            } else {
+                self.anim_k = target_k;
+            }
+        }
+
+        let bx1 = self.anim_x1.clamp(min_x1, vp.live_ceil);
+        let bx0 = (bx1 - vp.vis_span).max(p.x0);
+        self.base_x1 = bx1;
+        self.base_x0 = bx0;
+        if need_repaint {
+            ctx.request_repaint();
+        }
+    }
+
     fn settings_dialog(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -9348,6 +9498,8 @@ fn main() -> eframe::Result {
                 start_minimized,
                 flags: flags_for_app,
                 anim_x1: 0.0,
+                base_x0: 0.0,
+                base_x1: 0.0,
                 anim_y_top: 0.0,
                 anim_k: 1.0,
                 anim_last: None,
@@ -9812,5 +9964,74 @@ mod tests {
         );
         assert!(json.contains("\"totalBytes\": 500"));
         assert!(json.contains("\"name\": \"Browser\""));
+    }
+
+    #[test]
+    fn arc_label_layout_fits_inside_semicircle_without_collision() {
+        let arc_r = 35.0_f32;
+        let stroke_w = 4.2_f32;
+        let max_inner = 2.0_f32 * (arc_r - stroke_w * 0.5) - 8.0_f32; // 57.8 px
+
+        for sample in ["0 B", "12.29 MB", "999.99 GB"] {
+            let l = compute_arc_label_layout(arc_r, stroke_w, sample);
+            assert!(
+                l.max_text_w <= max_inner + 0.01,
+                "{}: max_text_w {} > inner {}",
+                sample,
+                l.max_text_w,
+                max_inner
+            );
+            let est_width = (sample.chars().count() as f32) * l.font_size * 0.56;
+            assert!(
+                est_width <= l.max_text_w,
+                "{}: est_width {} > max_text_w {}",
+                sample,
+                est_width,
+                l.max_text_w
+            );
+            assert!(
+                l.total_offset_y - l.bell_offset_y >= 14.0_f32,
+                "{}: bell too close to total ({} vs {})",
+                sample,
+                l.bell_offset_y,
+                l.total_offset_y
+            );
+            assert!(
+                l.bell_offset_y.abs() < arc_r - stroke_w,
+                "{}: bell exceeds arch top",
+                sample
+            );
+        }
+
+        let wide = compute_arc_label_layout(arc_r, stroke_w, "999.99 GB");
+        assert!(
+            wide.font_size <= 11.0_f32,
+            "999.99 GB font_size should shrink to <= 11.0, got {}",
+            wide.font_size
+        );
+    }
+
+    #[test]
+    fn live_viewport_scrolls_minimap_smoothly_right_to_left() {
+        let vp0 = compute_live_viewport(1000.0, 1300.0, 1.0, true, 1300.0);
+        let vp25 = compute_live_viewport(1000.0, 1300.0, 1.0, true, 1300.25);
+        let vp50 = compute_live_viewport(1000.0, 1300.0, 1.0, true, 1300.5);
+
+        assert!((vp0.x1 - 1293.0).abs() < 1e-6);
+        assert!((vp0.x0 - 1008.0).abs() < 1e-6);
+        assert!((vp0.vis_span - 285.0).abs() < 1e-6);
+        assert!((vp25.x1 - 1293.25).abs() < 1e-6 && (vp25.x0 - 1008.25).abs() < 1e-6);
+        assert!((vp50.x1 - 1293.5).abs() < 1e-6 && (vp50.x0 - 1008.5).abs() < 1e-6);
+
+        let x_at_0 = project_mini_x(1150.0, vp0.x0, vp0.x1, 0.0, 600.0);
+        let x_at_25 = project_mini_x(1150.0, vp25.x0, vp25.x1, 0.0, 600.0);
+        let x_at_50 = project_mini_x(1150.0, vp50.x0, vp50.x1, 0.0, 600.0);
+        assert!(
+            x_at_0 > x_at_25 && x_at_25 > x_at_50,
+            "fixed ts must move right-to-left smoothly: {}, {}, {}",
+            x_at_0,
+            x_at_25,
+            x_at_50
+        );
     }
 }

@@ -565,12 +565,6 @@
     buildLadder();
     updateScaleBtn();
 
-    // Update summary stats & mini timeline
-    drawChart($('mini-chart'), [
-      { color: UP, pts: miniUp },
-      { color: DOWN, pts: miniDown },
-    ], { x0, x1, yTop: Math.max(miniMax, 1) * 1.12, labels: false });
-
     drawRing(d.totalDown, d.totalUp);
     $('stat-down').textContent = fmtB(d.totalDown);
     $('stat-up').textContent = fmtB(d.totalUp);
@@ -686,6 +680,13 @@
       { color: UP, pts: visUp },
       { color: DOWN, pts: visDown },
     ], { x0: vx0, x1: vx1, yTop: yTop * 1.07, gridStep: niceStep(targetYTop / 8), bucket: c.bucket });
+
+    const miniVisUp = clipAndScale(c.miniUp, vx0, vx1, 1.0, Infinity);
+    const miniVisDown = clipAndScale(c.miniDown, vx0, vx1, 1.0, Infinity);
+    drawChart($('mini-chart'), [
+      { color: UP, pts: miniVisUp },
+      { color: DOWN, pts: miniVisDown },
+    ], { x0: vx0, x1: vx1, yTop: yTop * 1.07, labels: false });
 
     if (needMore) scheduleFrame();
   }
