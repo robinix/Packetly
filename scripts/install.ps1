@@ -59,9 +59,9 @@ try {
 Write-Host "Installed to $dest"
 
 # registers (or refreshes) the 'Packetly' logon task pointing at the installed exe
-& (Join-Path $dest 'packetly.exe') --install-autostart
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "autostart registration returned $LASTEXITCODE (is the task already fine?)"
+$reg = Start-Process -FilePath (Join-Path $dest 'packetly.exe') -ArgumentList '--install-autostart' -Wait -PassThru -WindowStyle Hidden
+if ($reg.ExitCode -ne 0) {
+    Write-Warning "autostart registration returned $($reg.ExitCode) (is the task already fine?)"
 }
 
 cmd /c "schtasks /run /tn Packetly >nul 2>&1"

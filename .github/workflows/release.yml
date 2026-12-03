@@ -74,7 +74,8 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
-          $stage = "Packetly"
+          $stage = "dist/Packetly"
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
           New-Item -ItemType Directory -Path "$stage/scripts" -Force | Out-Null
           $pub = 'packetly/src/Packetly/bin/Release/net8.0-windows/win-x64/publish'
           Get-ChildItem $pub | Copy-Item -Destination $stage -Recurse -Force
