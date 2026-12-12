@@ -553,17 +553,25 @@ impl SortKey {
             SortKey::Hosts => "Hosts",
         }
     }
+    fn short_label(self) -> &'static str {
+        match self {
+            SortKey::Total => "Total",
+            SortKey::Down => "Down",
+            SortKey::Up => "Up",
+            SortKey::Name => "Name",
+            SortKey::Hosts => "Hosts",
+        }
+    }
     fn all() -> [SortKey; 4] {
         [SortKey::Total, SortKey::Down, SortKey::Up, SortKey::Name]
     }
 
-    fn sel_keys() -> [SortKey; 5] {
+    fn sel_keys() -> [SortKey; 4] {
         [
             SortKey::Total,
             SortKey::Down,
             SortKey::Up,
             SortKey::Hosts,
-            SortKey::Name,
         ]
     }
 
@@ -572,7 +580,7 @@ impl SortKey {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum RowIcon {
     App(i64),
     Flag(String),
@@ -825,6 +833,38 @@ fn compute_arc_label_layout(arc_r: f32, stroke_w: f32, label: &str) -> ArcLabelL
         bell_offset_y: -(arc_r * 0.50_f32),
         total_offset_y: -1.5_f32,
     }
+}
+
+fn compute_sel_popup_pos(
+    frame: egui::Rect,
+    sel_x0: f32,
+    sel_x1: f32,
+    popup_w: f32,
+    popup_h: f32,
+    y_axis_gutter: f32,
+) -> egui::Pos2 {
+    let lo_x = sel_x0.min(sel_x1);
+    let hi_x = sel_x0.max(sel_x1);
+    let pad = 8.0_f32;
+    let gap = 12.0_f32;
+    let min_x = frame.left() + y_axis_gutter;
+    let max_x = (frame.right() - popup_w - pad).max(min_x);
+
+    let right_x = hi_x + gap;
+    let left_x = lo_x - gap - popup_w;
+    let raw_x = if right_x <= max_x {
+        right_x
+    } else if left_x >= min_x {
+        left_x
+    } else {
+        0.5_f32 * (lo_x + hi_x) - 0.5_f32 * popup_w
+    };
+    let x = raw_x.clamp(min_x, max_x);
+
+    let min_y = frame.top() + pad;
+    let max_y = (frame.bottom() - popup_h - pad).max(min_y);
+    let y = (frame.bottom() - popup_h - 14.0_f32).clamp(min_y, max_y);
+    egui::Pos2::new(x, y)
 }
 
 fn csv_escape(s: &str) -> String {
@@ -1228,6 +1268,61 @@ fn fmt_time_axis(secs: f64, mode: AxisMode) -> String {
 fn fmt_time_tooltip(secs: f64) -> String {
     let (y, m, d, hh, mm, ss) = civil(secs as i64);
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, hh, mm, ss)
+}
+
+fn fmt_duration_compact(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{}s", s)
+    } else if s < 3600 {
+        let m = s / 60;
+        let rem = s % 60;
+        if rem == 0 {
+            format!("{}m", m)
+        } else {
+            format!("{}m {}s", m, rem)
+        }
+    } else if s < 86400 {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if m == 0 {
+            format!("{}h", h)
+        } else {
+            format!("{}h {}m", h, m)
+        }
+    } else {
+        let d = s / 86400;
+        let h = (s % 86400) / 3600;
+        if h == 0 {
+            format!("{}d", d)
+        } else {
+            format!("{}d {}h", d, h)
+        }
+    }
+}
+
+fn fmt_selection_header(t0: f64, t1: f64) -> (String, String) {
+    let lo = t0.min(t1).round() as i64;
+    let hi = t0.max(t1).round() as i64;
+    let (y0, m0, d0, hh0, mm0, ss0) = civil(lo);
+    let (y1, m1, d1, hh1, mm1, ss1) = civil(hi);
+    let range = if y0 == y1 && m0 == m1 && d0 == d1 {
+        format!(
+            "{:02}:{:02}:{:02} – {:02}:{:02}:{:02}",
+            hh0, mm0, ss0, hh1, mm1, ss1
+        )
+    } else if y0 == y1 {
+        format!(
+            "{:02}-{:02} {:02}:{:02} – {:02}-{:02} {:02}:{:02}",
+            m0, d0, hh0, mm0, m1, d1, hh1, mm1
+        )
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02} – {:04}-{:02}-{:02} {:02}:{:02}",
+            y0, m0, d0, hh0, mm0, y1, m1, d1, hh1, mm1
+        )
+    };
+    (range, fmt_duration_compact(hi - lo))
 }
 
 const MONTH_NAMES: [&str; 12] = [
@@ -2374,6 +2469,7 @@ fn is_local_host(host: &str) -> bool {
         || (h.contains(':') && (h.starts_with("fc") || h.starts_with("fd")))
         || h == "::1"
         || h == "localhost"
+        || h == "..localmachine"
         || h.ends_with(".local")
         || h.ends_with(".lan")
         || h.ends_with(".bwrouter")
@@ -2390,6 +2486,29 @@ fn is_local_host(host: &str) -> bool {
         }
     }
     false
+}
+
+fn classify_sel_host(label: &str, region: Option<&str>) -> (RowIcon, String) {
+    let trimmed = label.trim();
+    let display = if trimmed.eq_ignore_ascii_case("..localmachine") {
+        "Local Machine".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if let Some(rg) = region {
+        let up = rg.trim().to_ascii_uppercase();
+        if up == "LAN" {
+            return (RowIcon::Lan, display);
+        }
+        if flag_known(&up) {
+            return (RowIcon::Flag(up), display);
+        }
+    }
+    if is_local_host(trimmed) {
+        (RowIcon::Lan, display)
+    } else {
+        (RowIcon::Globe, display)
+    }
 }
 
 /// Crisp painted Local Network (LAN) badge icon.
@@ -4514,147 +4633,644 @@ impl PacketlyApp {
                                             }
                                         }
                                         let fr = presp.transform.frame();
-                                        let pos = egui::Pos2::new(
-                                            fr.left() + 12.0,
-                                            (fr.bottom() - 325.0).max(fr.top() + 8.0),
+                                        let sel_x0 = presp.transform.position_from_point_x(
+                                            sd.t0.max(view_x0).min(view_x1),
                                         );
+                                        let sel_x1 = presp.transform.position_from_point_x(
+                                            sd.t1.max(view_x0).min(view_x1),
+                                        );
+                                        let popup_w = 392.0_f32;
+                                        let inner_w = popup_w - 28.0_f32;
+                                        let est_h = (156.0_f32
+                                            + (apps.len().min(6) as f32) * 32.0_f32
+                                            + if sd.hosts.is_empty() {
+                                                0.0_f32
+                                            } else {
+                                                34.0_f32
+                                                    + (sd.hosts.len().min(3) as f32) * 24.0_f32
+                                            })
+                                            .min(410.0_f32);
+                                        let pos = compute_sel_popup_pos(
+                                            *fr, sel_x0, sel_x1, popup_w, est_h, 80.0_f32,
+                                        );
+                                        let card_border = if dark_theme {
+                                            srgb_alpha(t.text, 0.14)
+                                        } else {
+                                            t.border
+                                        };
+                                        let hairline = if dark_theme {
+                                            srgb_alpha(t.text, 0.08)
+                                        } else {
+                                            t.border
+                                        };
+                                        let row_hover = if dark_theme {
+                                            srgb_alpha(t.text, 0.06)
+                                        } else {
+                                            srgb_alpha(t.accent, 0.08)
+                                        };
+                                        let pill_bg = if dark_theme {
+                                            srgb_alpha(t.text, 0.07)
+                                        } else {
+                                            t.card2
+                                        };
+                                        let pill_active_bg = srgb_alpha(
+                                            t.accent,
+                                            if dark_theme { 0.22 } else { 0.14 },
+                                        );
+                                        let bar_track = srgb_alpha(t.text, 0.08);
+                                        let popup_shadow = egui::epaint::Shadow {
+                                            offset: egui::vec2(0.0, 6.0),
+                                            blur: 18.0,
+                                            spread: 1.0,
+                                            color: egui::Color32::from_black_alpha(
+                                                if dark_theme { 125 } else { 38 },
+                                            ),
+                                        };
                                         egui::Area::new(egui::Id::new("sel-popup"))
                                             .order(egui::Order::Foreground)
                                             .fixed_pos(pos)
                                             .show(ctx, |ui| {
-                                                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                                    ui.set_min_width(340.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.weak(
-                                                            egui::RichText::new(format!(
-                                                                "{} - {}",
-                                                                fmt_time_tooltip(sd.t0),
-                                                                fmt_time_tooltip(sd.t1)
-                                                            ))
-                                                            .size(11.0),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if ui.small_button("✕").clicked() {
-                                                                    let _ = self.tx.send(
-                                                                        UiMsg::Selection(None),
-                                                                    );
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                    // Selected-period summary strip (cumulative total + peak matching Y-axis)
-                                                    ui.horizontal(|ui| {
-                                                        ui.strong(
-                                                            egui::RichText::new(fmt_b(
-                                                                sd.total_in + sd.total_out,
-                                                            ))
-                                                            .size(12.5)
-                                                            .color(t.text),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "↓ {}",
-                                                                fmt_b(sd.total_in)
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(t.in_c),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "↑ {}",
-                                                                fmt_b(sd.total_out)
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(t.out_c),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.label(
-                                                                    egui::RichText::new(format!(
-                                                                        "Peak {}",
-                                                                        fmt_b_unit(sel_peak, p.bucket)
-                                                                    ))
-                                                                    .size(10.5)
+                                                egui::Frame::none()
+                                                    .fill(t.card)
+                                                    .rounding(10.0_f32)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        card_border,
+                                                    ))
+                                                    .shadow(popup_shadow)
+                                                    .inner_margin(egui::Margin::symmetric(
+                                                        14.0, 12.0,
+                                                    ))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(inner_w);
+                                                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                                                        // ---- 1. Header: compact range + duration pill + subtle close ----
+                                                        let (range_lbl, dur_lbl) =
+                                                            fmt_selection_header(sd.t0, sd.t1);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            ui.label(
+                                                                egui::RichText::new(&range_lbl)
+                                                                    .size(11.0)
                                                                     .color(t.dim),
-                                                                );
-                                                            },
-                                                        );
-                                                    });
-                                                    ui.separator();
-                                                    ui.horizontal(|ui| {
-                                                        ui.weak(
-                                                            egui::RichText::new("App")
-                                                                .size(10.5)
-                                                                .color(t.dim),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.weak(
-                                                                    egui::RichText::new("Sort")
-                                                                        .size(10.5)
-                                                                        .color(t.dim),
-                                                                );
-                                                                egui::ComboBox::from_id_source(
-                                                                    "sel_sort",
+                                                            );
+                                                            egui::Frame::none()
+                                                                .fill(pill_bg)
+                                                                .rounding(4.0_f32)
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(
+                                                                        5.0, 1.5,
+                                                                    ),
                                                                 )
-                                                                .selected_text(
-                                                                    self.sel_sort.label(),
-                                                                )
-                                                                .width(86.0)
-                                                                .show_ui(ui, |ui| {
-                                                                    for k in SortKey::sel_keys() {
-                                                                        ui.selectable_value(
-                                                                            &mut self.sel_sort,
-                                                                            k,
-                                                                            k.label(),
-                                                                        );
-                                                                    }
-                                                                });
-                                                            },
-                                                        );
-                                                    });
-                                                    ui.separator();
-                                                    egui::ScrollArea::vertical()
-                                                        .max_height(190.0)
-                                                        .show(ui, |ui| {
-                                                            for a in apps.iter().take(20) {
-                                                                ui.horizontal(|ui| {
-                                                                    let icon = self.resolve_app_icon(
-                                                                        ctx, a.app_id, &a.name,
-                                                                    );
-                                                                    let (ir, _) = ui.allocate_exact_size(
-                                                                        egui::vec2(16.0, 16.0),
-                                                                        egui::Sense::hover(),
-                                                                    );
-                                                                    paint_resolved_app_icon(
-                                                                        ui.painter(),
-                                                                        ir,
-                                                                        &icon,
-                                                                        dark_theme,
-                                                                    );
-                                                                    let lbl = ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(&a.name).size(12.0),
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            &dur_lbl,
                                                                         )
-                                                                        .truncate()
-                                                                        .sense(egui::Sense::click()),
+                                                                        .size(10.0)
+                                                                        .color(t.dim),
                                                                     );
-                                                                    if lbl.hovered() {
+                                                                });
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    let (cr, cresp) = ui
+                                                                        .allocate_exact_size(
+                                                                            egui::vec2(20.0, 20.0),
+                                                                            egui::Sense::click(),
+                                                                        );
+                                                                    if cresp.hovered() {
+                                                                        ui.painter().rect_filled(
+                                                                            cr,
+                                                                            4.0_f32,
+                                                                            row_hover,
+                                                                        );
                                                                         ui.ctx().set_cursor_icon(
                                                                             egui::CursorIcon::PointingHand,
                                                                         );
                                                                     }
-                                                                    if lbl.clicked() {
+                                                                    ui.painter().text(
+                                                                        cr.center(),
+                                                                        egui::Align2::CENTER_CENTER,
+                                                                        "✕",
+                                                                        egui::FontId::proportional(
+                                                                            11.0,
+                                                                        ),
+                                                                        if cresp.hovered() {
+                                                                            t.text
+                                                                        } else {
+                                                                            t.dim
+                                                                        },
+                                                                    );
+                                                                    if cresp.clicked() {
+                                                                        let _ = self.tx.send(
+                                                                            UiMsg::Selection(None),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+
+                                                        // ---- 2. Summary metrics + two-tone proportion bar ----
+                                                        ui.add_space(5.0);
+                                                        let total_sel =
+                                                            (sd.total_in + sd.total_out).max(0.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                                            ui.strong(
+                                                                egui::RichText::new(fmt_b(
+                                                                    total_sel,
+                                                                ))
+                                                                .size(14.5)
+                                                                .color(t.text),
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "↓ {}",
+                                                                    fmt_b(sd.total_in)
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(t.in_c),
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "↑ {}",
+                                                                    fmt_b(sd.total_out)
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(t.out_c),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            format!(
+                                                                                "Peak {}",
+                                                                                fmt_b_unit(
+                                                                                    sel_peak,
+                                                                                    p.bucket
+                                                                                )
+                                                                            ),
+                                                                        )
+                                                                        .size(10.5)
+                                                                        .color(t.dim),
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+
+                                                        ui.add_space(6.0);
+                                                        let (bar_r, _) = ui.allocate_exact_size(
+                                                            egui::vec2(inner_w, 3.5),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            bar_r,
+                                                            2.0_f32,
+                                                            bar_track,
+                                                        );
+                                                        if total_sel > 0.0 {
+                                                            let in_frac = (sd.total_in / total_sel)
+                                                                .clamp(0.0, 1.0)
+                                                                as f32;
+                                                            let mut in_w = bar_r.width() * in_frac;
+                                                            let mut out_w = bar_r.width() - in_w;
+                                                            if sd.total_in > 0.0 && in_w < 2.0 {
+                                                                in_w = 2.0;
+                                                                out_w =
+                                                                    (bar_r.width() - in_w).max(0.0);
+                                                            }
+                                                            if sd.total_out > 0.0 && out_w < 2.0 {
+                                                                out_w = 2.0;
+                                                                in_w = (bar_r.width() - out_w)
+                                                                    .max(0.0);
+                                                            }
+                                                            if in_w > 0.0 {
+                                                                let gap = if out_w > 0.0 {
+                                                                    0.75_f32
+                                                                } else {
+                                                                    0.0_f32
+                                                                };
+                                                                ui.painter().rect_filled(
+                                                                    egui::Rect::from_min_size(
+                                                                        bar_r.min,
+                                                                        egui::vec2(
+                                                                            (in_w - gap).max(1.0),
+                                                                            bar_r.height(),
+                                                                        ),
+                                                                    ),
+                                                                    2.0_f32,
+                                                                    t.in_c,
+                                                                );
+                                                            }
+                                                            if out_w > 0.0 {
+                                                                let gap = if in_w > 0.0 {
+                                                                    0.75_f32
+                                                                } else {
+                                                                    0.0_f32
+                                                                };
+                                                                ui.painter().rect_filled(
+                                                                    egui::Rect::from_min_size(
+                                                                        egui::Pos2::new(
+                                                                            bar_r.left()
+                                                                                + in_w
+                                                                                + gap,
+                                                                            bar_r.top(),
+                                                                        ),
+                                                                        egui::vec2(
+                                                                            (out_w - gap).max(1.0),
+                                                                            bar_r.height(),
+                                                                        ),
+                                                                    ),
+                                                                    2.0_f32,
+                                                                    t.out_c,
+                                                                );
+                                                            }
+                                                        }
+
+                                                        // ---- 3. APPLICATIONS header + segmented sort pills ----
+                                                        ui.add_space(9.0);
+                                                        let (sep1, _) = ui.allocate_exact_size(
+                                                            egui::vec2(inner_w, 1.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter()
+                                                            .rect_filled(sep1, 0.0, hairline);
+                                                        ui.add_space(7.0);
+
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new("APPLICATIONS")
+                                                                    .size(9.5)
+                                                                    .strong()
+                                                                    .color(t.dim),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .x = 3.0;
+                                                                    for k in SortKey::sel_keys()
+                                                                        .into_iter()
+                                                                        .rev()
+                                                                    {
+                                                                        let active =
+                                                                            self.sel_sort == k;
+                                                                        let lbl = k.short_label();
+                                                                        let galley = ui
+                                                                            .painter()
+                                                                            .layout_no_wrap(
+                                                                                lbl.to_string(),
+                                                                                egui::FontId::proportional(10.0),
+                                                                                if active {
+                                                                                    t.text
+                                                                                } else {
+                                                                                    t.dim
+                                                                                },
+                                                                            );
+                                                                        let sz = egui::vec2(
+                                                                            galley.size().x + 10.0,
+                                                                            17.0,
+                                                                        );
+                                                                        let (pr, presp_p) = ui
+                                                                            .allocate_exact_size(
+                                                                                sz,
+                                                                                egui::Sense::click(),
+                                                                            );
+                                                                        if presp_p.hovered() {
+                                                                            ui.ctx().set_cursor_icon(
+                                                                                egui::CursorIcon::PointingHand,
+                                                                            );
+                                                                        }
+                                                                        let fill = if active {
+                                                                            pill_active_bg
+                                                                        } else if presp_p.hovered()
+                                                                        {
+                                                                            row_hover
+                                                                        } else {
+                                                                            egui::Color32::TRANSPARENT
+                                                                        };
+                                                                        if fill
+                                                                            != egui::Color32::TRANSPARENT
+                                                                        {
+                                                                            ui.painter()
+                                                                                .rect_filled(
+                                                                                    pr, 4.0_f32,
+                                                                                    fill,
+                                                                                );
+                                                                        }
+                                                                        if active {
+                                                                            ui.painter()
+                                                                                .rect_stroke(
+                                                                                    pr,
+                                                                                    4.0_f32,
+                                                                                    egui::Stroke::new(
+                                                                                        1.0_f32,
+                                                                                        srgb_alpha(
+                                                                                            t.accent,
+                                                                                            0.45,
+                                                                                        ),
+                                                                                    ),
+                                                                                );
+                                                                        }
+                                                                        ui.painter().galley(
+                                                                            egui::Pos2::new(
+                                                                                pr.center().x
+                                                                                    - galley
+                                                                                        .size()
+                                                                                        .x
+                                                                                        * 0.5,
+                                                                                pr.center().y
+                                                                                    - galley
+                                                                                        .size()
+                                                                                        .y
+                                                                                        * 0.5,
+                                                                            ),
+                                                                            galley,
+                                                                            t.text,
+                                                                        );
+                                                                        if presp_p.clicked() {
+                                                                            self.sel_sort = k;
+                                                                        }
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+
+                                                        // ---- 4. Interactive app rows with aligned columns + share bars ----
+                                                        ui.add_space(5.0);
+                                                        let max_app_total = apps
+                                                            .iter()
+                                                            .map(|a| a.in_bytes + a.out_bytes)
+                                                            .fold(0.0_f64, f64::max)
+                                                            .max(1.0);
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt("sel_apps_scroll")
+                                                            .max_height(200.0)
+                                                            .show(ui, |ui| {
+                                                                ui.spacing_mut().item_spacing.y =
+                                                                    2.0;
+                                                                let row_w = ui
+                                                                    .available_width()
+                                                                    .min(inner_w);
+                                                                if apps.is_empty() {
+                                                                    ui.add_space(4.0);
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            "No app traffic in this range",
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(t.dim),
+                                                                    );
+                                                                    ui.add_space(4.0);
+                                                                }
+                                                                for a in apps.iter().take(20) {
+                                                                    let icon = self
+                                                                        .resolve_app_icon(
+                                                                            ctx, a.app_id, &a.name,
+                                                                        );
+                                                                    let (rr, rresp) = ui
+                                                                        .allocate_exact_size(
+                                                                            egui::vec2(row_w, 30.0),
+                                                                            egui::Sense::click(),
+                                                                        );
+                                                                    if rresp.hovered() {
+                                                                        ui.painter().rect_filled(
+                                                                            rr,
+                                                                            5.0_f32,
+                                                                            row_hover,
+                                                                        );
+                                                                        ui.ctx().set_cursor_icon(
+                                                                            egui::CursorIcon::PointingHand,
+                                                                        );
+                                                                    }
+                                                                    let painter = ui.painter_at(rr);
+                                                                    let top_cy = rr.top() + 11.5;
+
+                                                                    // App icon (16x16)
+                                                                    let ir = egui::Rect::from_center_size(
+                                                                        egui::Pos2::new(
+                                                                            rr.left() + 12.0,
+                                                                            top_cy,
+                                                                        ),
+                                                                        egui::vec2(16.0, 16.0),
+                                                                    );
+                                                                    paint_resolved_app_icon(
+                                                                        &painter, ir, &icon,
+                                                                        dark_theme,
+                                                                    );
+
+                                                                    // Fixed right-aligned ↑ and ↓ columns
+                                                                    let up_g = painter.layout_no_wrap(
+                                                                        format!(
+                                                                            "↑ {}",
+                                                                            fmt_b(a.out_bytes)
+                                                                        ),
+                                                                        egui::FontId::proportional(
+                                                                            11.0,
+                                                                        ),
+                                                                        t.out_c,
+                                                                    );
+                                                                    let dn_g = painter.layout_no_wrap(
+                                                                        format!(
+                                                                            "↓ {}",
+                                                                            fmt_b(a.in_bytes)
+                                                                        ),
+                                                                        egui::FontId::proportional(
+                                                                            11.0,
+                                                                        ),
+                                                                        t.in_c,
+                                                                    );
+                                                                    let up_right = rr.right() - 6.0;
+                                                                    let dn_right = up_right - 76.0;
+                                                                    painter.galley(
+                                                                        egui::Pos2::new(
+                                                                            up_right - up_g.size().x,
+                                                                            top_cy
+                                                                                - up_g.size().y
+                                                                                    * 0.5,
+                                                                        ),
+                                                                        up_g,
+                                                                        t.out_c,
+                                                                    );
+                                                                    painter.galley(
+                                                                        egui::Pos2::new(
+                                                                            dn_right - dn_g.size().x,
+                                                                            top_cy
+                                                                                - dn_g.size().y
+                                                                                    * 0.5,
+                                                                        ),
+                                                                        dn_g,
+                                                                        t.in_c,
+                                                                    );
+
+                                                                    // Truncated app name + muted host count
+                                                                    let name_x = rr.left() + 26.0;
+                                                                    let name_right_limit =
+                                                                        (dn_right - 82.0)
+                                                                            .max(name_x + 48.0);
+                                                                    let host_badge = if a.host_count
+                                                                        > 0
+                                                                    {
+                                                                        let txt = if a.host_count
+                                                                            == 1
+                                                                        {
+                                                                            "1 host".to_string()
+                                                                        } else {
+                                                                            format!(
+                                                                                "{} hosts",
+                                                                                a.host_count
+                                                                            )
+                                                                        };
+                                                                        Some(
+                                                                            painter.layout_no_wrap(
+                                                                                txt,
+                                                                                egui::FontId::proportional(10.0),
+                                                                                t.dim,
+                                                                            ),
+                                                                        )
+                                                                    } else {
+                                                                        None
+                                                                    };
+                                                                    let badge_reserve = host_badge
+                                                                        .as_ref()
+                                                                        .map(|g| g.size().x + 6.0)
+                                                                        .unwrap_or(0.0);
+                                                                    let mut name_job =
+                                                                        egui::text::LayoutJob::default();
+                                                                    name_job.append(
+                                                                        &a.name,
+                                                                        0.0,
+                                                                        egui::TextFormat {
+                                                                            font_id: egui::FontId::proportional(12.0),
+                                                                            color: t.text,
+                                                                            ..Default::default()
+                                                                        },
+                                                                    );
+                                                                    name_job.wrap.max_width =
+                                                                        (name_right_limit
+                                                                            - name_x
+                                                                            - badge_reserve)
+                                                                            .max(36.0);
+                                                                    name_job.wrap.max_rows = 1;
+                                                                    name_job.wrap.break_anywhere =
+                                                                        true;
+                                                                    name_job
+                                                                        .wrap
+                                                                        .overflow_character =
+                                                                        Some('…');
+                                                                    let name_g =
+                                                                        painter.layout_job(name_job);
+                                                                    let name_end_x =
+                                                                        name_x + name_g.size().x;
+                                                                    painter.galley(
+                                                                        egui::Pos2::new(
+                                                                            name_x,
+                                                                            top_cy
+                                                                                - name_g.size().y
+                                                                                    * 0.5,
+                                                                        ),
+                                                                        name_g,
+                                                                        t.text,
+                                                                    );
+                                                                    if let Some(bg) = host_badge {
+                                                                        if name_end_x
+                                                                            + 6.0
+                                                                            + bg.size().x
+                                                                            <= name_right_limit + 4.0
+                                                                        {
+                                                                            painter.galley(
+                                                                                egui::Pos2::new(
+                                                                                    name_end_x
+                                                                                        + 6.0,
+                                                                                    top_cy
+                                                                                        - bg.size().y
+                                                                                            * 0.5
+                                                                                        + 0.5,
+                                                                                ),
+                                                                                bg,
+                                                                                t.dim,
+                                                                            );
+                                                                        }
+                                                                    }
+
+                                                                    // Slim proportional share bar per app
+                                                                    let sb_left = name_x;
+                                                                    let sb_w = (up_right - sb_left)
+                                                                        .max(20.0);
+                                                                    let sb_r =
+                                                                        egui::Rect::from_min_size(
+                                                                            egui::Pos2::new(
+                                                                                sb_left,
+                                                                                rr.bottom() - 4.5,
+                                                                            ),
+                                                                            egui::vec2(sb_w, 2.5),
+                                                                        );
+                                                                    painter.rect_filled(
+                                                                        sb_r, 1.5_f32, bar_track,
+                                                                    );
+                                                                    let app_tot =
+                                                                        a.in_bytes + a.out_bytes;
+                                                                    let fill_w = (sb_w
+                                                                        * ((app_tot / max_app_total)
+                                                                            .clamp(0.0, 1.0)
+                                                                            as f32))
+                                                                        .max(if app_tot > 0.0 {
+                                                                            2.0
+                                                                        } else {
+                                                                            0.0
+                                                                        });
+                                                                    if fill_w > 0.0 {
+                                                                        let in_part = if app_tot
+                                                                            > 0.0
+                                                                        {
+                                                                            fill_w
+                                                                                * ((a.in_bytes
+                                                                                    / app_tot)
+                                                                                    .clamp(0.0, 1.0)
+                                                                                    as f32)
+                                                                        } else {
+                                                                            0.0
+                                                                        };
+                                                                        let out_part =
+                                                                            (fill_w - in_part)
+                                                                                .max(0.0);
+                                                                        if in_part > 0.0 {
+                                                                            painter.rect_filled(
+                                                                                egui::Rect::from_min_size(
+                                                                                    sb_r.min,
+                                                                                    egui::vec2(in_part, 2.5),
+                                                                                ),
+                                                                                1.5_f32,
+                                                                                t.in_c,
+                                                                            );
+                                                                        }
+                                                                        if out_part > 0.0 {
+                                                                            painter.rect_filled(
+                                                                                egui::Rect::from_min_size(
+                                                                                    egui::Pos2::new(
+                                                                                        sb_r.left()
+                                                                                            + in_part,
+                                                                                        sb_r.top(),
+                                                                                    ),
+                                                                                    egui::vec2(out_part, 2.5),
+                                                                                ),
+                                                                                1.5_f32,
+                                                                                t.out_c,
+                                                                            );
+                                                                        }
+                                                                    }
+
+                                                                    if rresp.clicked() {
                                                                         let _ = self.tx.send(
                                                                             UiMsg::AppDetail(Some((
                                                                                 a.app_id,
@@ -4663,67 +5279,129 @@ impl PacketlyApp {
                                                                             ))),
                                                                         );
                                                                     }
-                                                                    ui.weak(
-                                                                        egui::RichText::new(format!(
-                                                                            "+{}",
-                                                                            a.host_count
-                                                                        ))
-                                                                        .size(10.5)
-                                                                        .color(t.dim),
-                                                                    );
-                                                                    ui.with_layout(
-                                                                        egui::Layout::right_to_left(
-                                                                            egui::Align::Center,
-                                                                        ),
-                                                                        |ui| {
-                                                                            ui.weak(
-                                                                                egui::RichText::new(
-                                                                                    format!("↑ {}", fmt_b(a.out_bytes)),
-                                                                                )
-                                                                                .color(t.out_c),
-                                                                            );
-                                                                            ui.weak(
-                                                                                egui::RichText::new(
-                                                                                    format!("↓ {}", fmt_b(a.in_bytes)),
-                                                                                )
-                                                                                .color(t.in_c),
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                });
-                                                            }
-                                                        });
-                                                                                                        if !sd.hosts.is_empty() {
-                                                        ui.separator();
-                                                        for h in sd.hosts.iter().take(3) {
-                                                            ui.horizontal(|ui| {
-                                                                if let Some(rg) =
-                                                                    h.region.as_deref()
-                                                                {
-                                                                    flag_ui(ui, rg);
                                                                 }
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(&h.label)
-                                                                            .size(11.5),
-                                                                    )
-                                                                    .truncate(),
-                                                                );
-                                                                ui.with_layout(
-                                                                    egui::Layout::right_to_left(
-                                                                        egui::Align::Center,
+                                                            });
+
+                                                        // ---- 5. TOP HOSTS section with consistent 16x16 icons ----
+                                                        if !sd.hosts.is_empty() {
+                                                            ui.add_space(7.0);
+                                                            let (sep2, _) = ui.allocate_exact_size(
+                                                                egui::vec2(inner_w, 1.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter()
+                                                                .rect_filled(sep2, 0.0, hairline);
+                                                            ui.add_space(7.0);
+                                                            ui.label(
+                                                                egui::RichText::new("TOP HOSTS")
+                                                                    .size(9.5)
+                                                                    .strong()
+                                                                    .color(t.dim),
+                                                            );
+                                                            ui.add_space(4.0);
+
+                                                            for h in sd.hosts.iter().take(3) {
+                                                                let (h_icon, display_label) =
+                                                                    classify_sel_host(
+                                                                        &h.label,
+                                                                        h.region.as_deref(),
+                                                                    );
+                                                                let (hr, hresp) = ui
+                                                                    .allocate_exact_size(
+                                                                        egui::vec2(inner_w, 22.0),
+                                                                        egui::Sense::hover(),
+                                                                    );
+                                                                if hresp.hovered() {
+                                                                    ui.painter().rect_filled(
+                                                                        hr, 4.0_f32, row_hover,
+                                                                    );
+                                                                }
+                                                                let hp = ui.painter_at(hr);
+                                                                let cy = hr.center().y;
+                                                                let icon_cx = hr.left() + 12.0;
+                                                                match h_icon {
+                                                                    RowIcon::Flag(ref code) => {
+                                                                        let fr_i = egui::Rect::from_center_size(
+                                                                            egui::Pos2::new(icon_cx, cy),
+                                                                            egui::vec2(15.0, 10.5),
+                                                                        );
+                                                                        draw_flag(&hp, &fr_i, code);
+                                                                    }
+                                                                    RowIcon::Lan => {
+                                                                        let lr_i = egui::Rect::from_center_size(
+                                                                            egui::Pos2::new(icon_cx, cy),
+                                                                            egui::vec2(14.0, 12.0),
+                                                                        );
+                                                                        draw_lan_icon(&hp, &lr_i);
+                                                                    }
+                                                                    _ => {
+                                                                        let gr_i = egui::Rect::from_center_size(
+                                                                            egui::Pos2::new(icon_cx, cy),
+                                                                            egui::vec2(13.0, 13.0),
+                                                                        );
+                                                                        draw_globe_icon(
+                                                                            &hp, &gr_i, t.dim,
+                                                                        );
+                                                                    }
+                                                                }
+
+                                                                let tot_g = hp.layout_no_wrap(
+                                                                    fmt_b(h.in_bytes + h.out_bytes),
+                                                                    egui::FontId::proportional(
+                                                                        11.0,
                                                                     ),
-                                                                    |ui| {
-                                                                        ui.weak(fmt_b(
-                                                                            h.in_bytes
-                                                                                + h.out_bytes,
-                                                                        ));
+                                                                    t.dim,
+                                                                );
+                                                                let tot_x = hr.right()
+                                                                    - 6.0
+                                                                    - tot_g.size().x;
+                                                                hp.galley(
+                                                                    egui::Pos2::new(
+                                                                        tot_x,
+                                                                        cy - tot_g.size().y * 0.5,
+                                                                    ),
+                                                                    tot_g,
+                                                                    t.dim,
+                                                                );
+
+                                                                let lbl_x = hr.left() + 26.0;
+                                                                let mut h_job =
+                                                                    egui::text::LayoutJob::default();
+                                                                h_job.append(
+                                                                    &display_label,
+                                                                    0.0,
+                                                                    egui::TextFormat {
+                                                                        font_id: egui::FontId::proportional(11.5),
+                                                                        color: t.text,
+                                                                        ..Default::default()
                                                                     },
                                                                 );
-                                                            });
+                                                                h_job.wrap.max_width =
+                                                                    (tot_x - lbl_x - 10.0)
+                                                                        .max(40.0);
+                                                                h_job.wrap.max_rows = 1;
+                                                                h_job.wrap.break_anywhere = true;
+                                                                h_job.wrap.overflow_character =
+                                                                    Some('…');
+                                                                let h_g = hp.layout_job(h_job);
+                                                                hp.galley(
+                                                                    egui::Pos2::new(
+                                                                        lbl_x,
+                                                                        cy - h_g.size().y * 0.5,
+                                                                    ),
+                                                                    h_g,
+                                                                    t.text,
+                                                                );
+
+                                                                hresp.on_hover_text(format!(
+                                                                    "{}  ·  ↓ {}   ↑ {}",
+                                                                    display_label,
+                                                                    fmt_b(h.in_bytes),
+                                                                    fmt_b(h.out_bytes)
+                                                                ));
+                                                            }
                                                         }
-                                                    }
-                                                });
+                                                    });
                                             });
                                     }
                                 }
@@ -10032,6 +10710,109 @@ mod tests {
             x_at_0,
             x_at_25,
             x_at_50
+        );
+    }
+
+    #[test]
+    fn sel_popup_pos_clears_y_axis_and_flips_near_right_edge() {
+        let frame = egui::Rect::from_min_max(
+            egui::Pos2::new(20.0, 50.0),
+            egui::Pos2::new(1020.0, 550.0),
+        );
+        let popup_w = 392.0_f32;
+        let popup_h = 300.0_f32;
+        let y_gutter = 80.0_f32;
+        let min_x = 100.0_f32; // frame.left() + y_gutter
+        let max_x = 620.0_f32; // frame.right() - popup_w - 8.0
+
+        // 1. Selection on the left half -> sits cleanly to the right of selection
+        let p_left = compute_sel_popup_pos(frame, 120.0, 220.0, popup_w, popup_h, y_gutter);
+        assert!((p_left.x - 232.0).abs() < 0.01, "expected 232.0, got {}", p_left.x);
+        assert!(p_left.y >= 58.0 && p_left.y <= 242.0, "y out of frame: {}", p_left.y);
+
+        // 2. Selection near the right edge -> flips to the left of selection
+        let p_right = compute_sel_popup_pos(frame, 700.0, 860.0, popup_w, popup_h, y_gutter);
+        assert!((p_right.x - 296.0).abs() < 0.01, "expected 296.0, got {}", p_right.x);
+
+        // 3. Selection inside Y-axis gutter -> pushed past Y-axis labels
+        let p_gutter = compute_sel_popup_pos(frame, 25.0, 60.0, popup_w, popup_h, y_gutter);
+        assert!(p_gutter.x >= min_x - 0.01, "covered Y-axis gutter: {}", p_gutter.x);
+
+        // 4. Wide selection spanning most of plot -> clamped inside [min_x, max_x]
+        let p_wide = compute_sel_popup_pos(frame, 50.0, 950.0, popup_w, popup_h, y_gutter);
+        assert!(
+            p_wide.x >= min_x - 0.01 && p_wide.x <= max_x + 0.01,
+            "wide selection escaped bounds [{}, {}]: {}",
+            min_x,
+            max_x,
+            p_wide.x
+        );
+
+        // 5. Reversed selection coordinates behave identically
+        let p_rev = compute_sel_popup_pos(frame, 860.0, 700.0, popup_w, popup_h, y_gutter);
+        assert!((p_rev.x - p_right.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn selection_header_omits_duplicate_date_and_formats_duration() {
+        let (day_start, _) = local_day_bounds(2026, 6, 15);
+        let t0 = (day_start + 19 * 3600 + 60 + 31) as f64; // 2026-06-15 19:01:31
+
+        // 1. Same-day 79s span: no duplicated date, compact duration
+        let (range, dur) = fmt_selection_header(t0, t0 + 79.0);
+        assert_eq!(range, "19:01:31 – 19:02:50");
+        assert_eq!(dur, "1m 19s");
+
+        // 2. Sub-minute span
+        let (range_s, dur_s) = fmt_selection_header(t0, t0 + 45.0);
+        assert_eq!(range_s, "19:01:31 – 19:02:16");
+        assert_eq!(dur_s, "45s");
+
+        // 3. Multi-hour same-day span
+        let h0 = (day_start + 3600) as f64;
+        let (range_h, dur_h) = fmt_selection_header(h0, h0 + 2.0 * 3600.0 + 15.0 * 60.0);
+        assert_eq!(range_h, "01:00:00 – 03:15:00");
+        assert_eq!(dur_h, "2h 15m");
+
+        // 4. Cross-day span includes both dates and days+hours duration
+        let d0 = (day_start + 10 * 3600) as f64;
+        let (range_d, dur_d) = fmt_selection_header(d0, d0 + 26.0 * 3600.0);
+        assert_eq!(range_d, "06-15 10:00 – 06-16 12:00");
+        assert_eq!(dur_d, "1d 2h");
+
+        // 5. Reversed inputs normalize cleanly
+        assert_eq!(fmt_selection_header(t0 + 79.0, t0), (range, dur));
+    }
+
+    #[test]
+    fn classify_sel_host_assigns_consistent_icons_and_cleans_localmachine() {
+        assert_eq!(
+            classify_sel_host("www.tokenrouter.com", Some("US")),
+            (RowIcon::Flag("US".into()), "www.tokenrouter.com".into())
+        );
+        assert_eq!(
+            classify_sel_host("www.example.de", Some("de")),
+            (RowIcon::Flag("DE".into()), "www.example.de".into())
+        );
+        assert_eq!(
+            classify_sel_host("..localmachine", None),
+            (RowIcon::Lan, "Local Machine".into())
+        );
+        assert_eq!(
+            classify_sel_host("RTKGW.bwrouter", None),
+            (RowIcon::Lan, "RTKGW.bwrouter".into())
+        );
+        assert_eq!(
+            classify_sel_host("192.168.1.5", Some("LAN")),
+            (RowIcon::Lan, "192.168.1.5".into())
+        );
+        assert_eq!(
+            classify_sel_host("1.1.1.1", None),
+            (RowIcon::Globe, "1.1.1.1".into())
+        );
+        assert_eq!(
+            classify_sel_host("8.8.8.8", Some("ZZ")),
+            (RowIcon::Globe, "8.8.8.8".into())
         );
     }
 }

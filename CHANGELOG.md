@@ -2,6 +2,14 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.10.2 — Redesigned Graph Selection Popup Card
+
+### User-facing changes
+- **Smart popup placement (`packetly-ui`):** Positioned the graph selection popup beside the selected time band (`compute_sel_popup_pos`), flipping left when near the right edge and always clearing the left Y-axis gutter so speed labels (`15.00 MB/s`, `12.50 MB/s`, etc.) are never obscured.
+- **Compact header & duration badge (`packetly-ui`):** Replaced duplicated date prefixes with a compact time range (`19:01:31 – 19:02:50`, showing both dates only across midnight) paired with a duration pill (`1m 19s`, `45s`, `2h 15m`, `1d 2h`) via `fmt_selection_header`, plus a subtle hover-only `✕` close button.
+- **Polished card layout, summary bar & segmented sort pills (`packetly-ui`):** Styled the popup as a crisp elevated floating card (`392 px` width, rounded corners, soft shadow) with a prominent total, colored `↓`/`↑` breakdown, right-aligned `Peak` readout, a two-tone Download/Upload proportion bar, and compact inline segmented sort pills (`Total`, `Down`, `Up`, `Hosts`) replacing the clunky dropdown.
+- **Interactive app rows & consistent Top Hosts icons (`packetly-ui`):** Upgraded app rows to full-row hover/click targets with aligned `↓`/`↑` columns, muted `N hosts` counts, and per-app proportional share bars. Added a `TOP HOSTS` section where every row gets a consistent `16×16` icon slot (country flag, LAN badge for private IPs/`.bwrouter`/`..localmachine`, or globe for unknown WAN via `classify_sel_host`), cleans `..localmachine` to `Local Machine`, and shows per-host `↓`/`↑` details on hover.
+
 ## v1.10.1 — Semicircle Total Fit & Smooth Continuous Minimap Scrolling
 
 ### User-facing changes
