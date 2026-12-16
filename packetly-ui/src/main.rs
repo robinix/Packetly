@@ -15,23 +15,56 @@ use std::time::Duration;
 const API: &str = "http://127.0.0.1:8912";
 const TOP_N: usize = 10;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ThemeKind {
-    Dark,
-    Light,
+    Obsidian,
     Elite,
+    Dark,
+    MidnightForest,
+    SunsetSlate,
+    Light,
 }
 
 impl ThemeKind {
     fn label(self) -> &'static str {
         match self {
+            ThemeKind::Obsidian => "Obsidian (Charcoal)",
+            ThemeKind::Elite => "Elite (Navy)",
             ThemeKind::Dark => "Dark (AMOLED)",
+            ThemeKind::MidnightForest => "Midnight Forest",
+            ThemeKind::SunsetSlate => "Sunset Slate",
             ThemeKind::Light => "Light",
-            ThemeKind::Elite => "Elite (navy)",
         }
     }
-    fn all() -> [ThemeKind; 3] {
-        [ThemeKind::Dark, ThemeKind::Light, ThemeKind::Elite]
+    fn pref_str(self) -> &'static str {
+        match self {
+            ThemeKind::Obsidian => "obsidian",
+            ThemeKind::Elite => "elite",
+            ThemeKind::Dark => "dark",
+            ThemeKind::MidnightForest => "forest",
+            ThemeKind::SunsetSlate => "sunset",
+            ThemeKind::Light => "light",
+        }
+    }
+    fn from_pref(s: &str) -> Self {
+        match s.trim() {
+            "obsidian" => ThemeKind::Obsidian,
+            "elite" => ThemeKind::Elite,
+            "forest" => ThemeKind::MidnightForest,
+            "sunset" => ThemeKind::SunsetSlate,
+            "light" => ThemeKind::Light,
+            _ => ThemeKind::Dark,
+        }
+    }
+    fn all() -> [ThemeKind; 6] {
+        [
+            ThemeKind::Obsidian,
+            ThemeKind::Elite,
+            ThemeKind::Dark,
+            ThemeKind::MidnightForest,
+            ThemeKind::SunsetSlate,
+            ThemeKind::Light,
+        ]
     }
 }
 
@@ -54,40 +87,68 @@ struct Theme {
 }
 
 impl Theme {
+    fn for_kind(k: ThemeKind) -> Self {
+        match k {
+            ThemeKind::Obsidian => Self::obsidian(),
+            ThemeKind::Elite => Self::elite(),
+            ThemeKind::Dark => Self::dark(),
+            ThemeKind::MidnightForest => Self::midnight_forest(),
+            ThemeKind::SunsetSlate => Self::sunset_slate(),
+            ThemeKind::Light => Self::light(),
+        }
+    }
+    fn obsidian() -> Self {
+        Self {
+            nav_bg: egui::Color32::from_rgb(13, 15, 20),
+            bg: egui::Color32::from_rgb(16, 18, 24),
+            plot_bg: egui::Color32::from_rgb(16, 18, 24),
+            card: egui::Color32::from_rgb(23, 26, 34),
+            card2: egui::Color32::from_rgb(30, 34, 44),
+            border: egui::Color32::from_rgb(42, 47, 60),
+            text: egui::Color32::from_rgb(226, 232, 240),
+            dim: egui::Color32::from_rgb(138, 148, 166),
+            grid: srgb_alpha(egui::Color32::WHITE, 0.045),
+            axis: egui::Color32::from_rgb(144, 154, 172),
+            accent: egui::Color32::from_rgb(45, 212, 191),
+            in_c: egui::Color32::from_rgb(139, 92, 246),
+            out_c: egui::Color32::from_rgb(45, 212, 191),
+            danger: egui::Color32::from_rgb(239, 96, 96),
+        }
+    }
     fn light() -> Self {
         Self {
             nav_bg: egui::Color32::WHITE,
             bg: egui::Color32::WHITE,
-            plot_bg: egui::Color32::from_rgb(222, 240, 234),
+            plot_bg: egui::Color32::from_rgb(244, 247, 246),
             card: egui::Color32::WHITE,
-            card2: egui::Color32::from_rgb(244, 247, 246),
-            border: egui::Color32::from_rgb(226, 232, 230),
+            card2: egui::Color32::from_rgb(236, 242, 240),
+            border: egui::Color32::from_rgb(218, 226, 224),
             text: egui::Color32::from_rgb(31, 41, 55),
-            dim: egui::Color32::from_rgb(120, 130, 140),
-            grid: srgb_alpha(egui::Color32::WHITE, 0.45),
-            axis: egui::Color32::from_rgb(110, 122, 132),
-            accent: egui::Color32::from_rgb(59, 130, 246),
-            in_c: egui::Color32::from_rgb(134, 90, 222),
-            out_c: egui::Color32::from_rgb(127, 181, 240),
-            danger: egui::Color32::from_rgb(220, 80, 70),
+            dim: egui::Color32::from_rgb(112, 124, 136),
+            grid: srgb_alpha(egui::Color32::from_rgb(15, 23, 42), 0.07),
+            axis: egui::Color32::from_rgb(100, 114, 126),
+            accent: egui::Color32::from_rgb(13, 148, 136),
+            in_c: egui::Color32::from_rgb(124, 58, 237),
+            out_c: egui::Color32::from_rgb(13, 148, 136),
+            danger: egui::Color32::from_rgb(220, 72, 68),
         }
     }
     fn dark() -> Self {
         Self {
-            nav_bg: egui::Color32::from_rgb(10, 12, 11),
-            bg: egui::Color32::from_rgb(8, 10, 9),
+            nav_bg: egui::Color32::from_rgb(8, 10, 12),
+            bg: egui::Color32::from_rgb(6, 7, 9),
             plot_bg: egui::Color32::from_rgb(0, 0, 0),
-            card: egui::Color32::from_rgb(15, 19, 17),
-            card2: egui::Color32::from_rgb(21, 26, 23),
-            border: egui::Color32::from_rgb(30, 38, 34),
-            text: egui::Color32::from_rgb(220, 232, 226),
-            dim: egui::Color32::from_rgb(125, 143, 134),
-            grid: srgb_alpha(egui::Color32::WHITE, 0.05),
-            axis: egui::Color32::from_rgb(120, 138, 130),
-            accent: egui::Color32::from_rgb(96, 165, 250),
-            in_c: egui::Color32::from_rgb(122, 84, 235),
-            out_c: egui::Color32::from_rgb(132, 178, 242),
-            danger: egui::Color32::from_rgb(230, 100, 90),
+            card: egui::Color32::from_rgb(14, 16, 20),
+            card2: egui::Color32::from_rgb(21, 24, 30),
+            border: egui::Color32::from_rgb(32, 37, 46),
+            text: egui::Color32::from_rgb(226, 234, 242),
+            dim: egui::Color32::from_rgb(130, 142, 156),
+            grid: srgb_alpha(egui::Color32::WHITE, 0.055),
+            axis: egui::Color32::from_rgb(134, 146, 160),
+            accent: egui::Color32::from_rgb(34, 211, 238),
+            in_c: egui::Color32::from_rgb(139, 92, 246),
+            out_c: egui::Color32::from_rgb(34, 211, 238),
+            danger: egui::Color32::from_rgb(239, 96, 96),
         }
     }
     fn elite() -> Self {
@@ -98,14 +159,50 @@ impl Theme {
             card: egui::Color32::from_rgb(25, 33, 52),
             card2: egui::Color32::from_rgb(30, 40, 62),
             border: egui::Color32::from_rgb(42, 53, 82),
-            text: egui::Color32::from_rgb(204, 212, 228),
-            dim: egui::Color32::from_rgb(118, 130, 158),
-            grid: srgb_alpha(egui::Color32::WHITE, 0.035),
-            axis: egui::Color32::from_rgb(132, 143, 168),
+            text: egui::Color32::from_rgb(208, 216, 232),
+            dim: egui::Color32::from_rgb(122, 134, 162),
+            grid: srgb_alpha(egui::Color32::WHITE, 0.04),
+            axis: egui::Color32::from_rgb(136, 148, 174),
             accent: egui::Color32::from_rgb(132, 179, 60),
-            in_c: egui::Color32::from_rgb(122, 84, 235),
-            out_c: egui::Color32::from_rgb(110, 147, 232),
+            in_c: egui::Color32::from_rgb(139, 92, 246),
+            out_c: egui::Color32::from_rgb(45, 212, 191),
             danger: egui::Color32::from_rgb(230, 100, 90),
+        }
+    }
+    fn midnight_forest() -> Self {
+        Self {
+            nav_bg: egui::Color32::from_rgb(9, 17, 15),
+            bg: egui::Color32::from_rgb(11, 20, 18),
+            plot_bg: egui::Color32::from_rgb(11, 21, 19),
+            card: egui::Color32::from_rgb(17, 30, 27),
+            card2: egui::Color32::from_rgb(23, 39, 35),
+            border: egui::Color32::from_rgb(34, 56, 50),
+            text: egui::Color32::from_rgb(218, 236, 230),
+            dim: egui::Color32::from_rgb(124, 154, 144),
+            grid: srgb_alpha(egui::Color32::WHITE, 0.045),
+            axis: egui::Color32::from_rgb(132, 162, 152),
+            accent: egui::Color32::from_rgb(52, 211, 153),
+            in_c: egui::Color32::from_rgb(155, 114, 248),
+            out_c: egui::Color32::from_rgb(52, 211, 153),
+            danger: egui::Color32::from_rgb(239, 96, 96),
+        }
+    }
+    fn sunset_slate() -> Self {
+        Self {
+            nav_bg: egui::Color32::from_rgb(17, 15, 22),
+            bg: egui::Color32::from_rgb(21, 19, 27),
+            plot_bg: egui::Color32::from_rgb(21, 19, 27),
+            card: egui::Color32::from_rgb(30, 27, 39),
+            card2: egui::Color32::from_rgb(38, 34, 50),
+            border: egui::Color32::from_rgb(54, 48, 70),
+            text: egui::Color32::from_rgb(232, 226, 240),
+            dim: egui::Color32::from_rgb(148, 138, 166),
+            grid: srgb_alpha(egui::Color32::WHITE, 0.045),
+            axis: egui::Color32::from_rgb(154, 144, 174),
+            accent: egui::Color32::from_rgb(251, 113, 133),
+            in_c: egui::Color32::from_rgb(155, 114, 248),
+            out_c: egui::Color32::from_rgb(251, 113, 133),
+            danger: egui::Color32::from_rgb(248, 113, 113),
         }
     }
     fn alpha(c: egui::Color32, a: u8) -> egui::Color32 {
@@ -152,6 +249,42 @@ fn paint_gradient_fill(
         let vi = (i * 2) as u32;
         mesh.colored_vertex(egui::Pos2::new(pt.x, y), top_c);
         mesh.colored_vertex(egui::Pos2::new(pt.x, base_y), bot_c);
+        if i > 0 {
+            let prev = vi - 2;
+            mesh.add_triangle(prev, prev + 1, vi);
+            mesh.add_triangle(prev + 1, vi + 1, vi);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Render a stacked vertical-gradient band strictly between `lower_pts` and `upper_pts`
+/// so Upload sits cleanly on top of Download without muddying overlapping fills.
+fn paint_stacked_band_fill(
+    painter: &egui::Painter,
+    lower_pts: &[egui::Pos2],
+    upper_pts: &[egui::Pos2],
+    color: egui::Color32,
+    a_top: f32,
+    a_bot: f32,
+) {
+    let n = lower_pts.len().min(upper_pts.len());
+    if n < 2 {
+        return;
+    }
+    let top_c = srgb_alpha(color, a_top);
+    let bot_c = srgb_alpha(color, a_bot);
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(n * 2);
+    mesh.indices.reserve((n - 1) * 6);
+    for i in 0..n {
+        let up = upper_pts[i];
+        let lo = lower_pts[i];
+        let y_top = up.y.min(lo.y);
+        let y_bot = lo.y;
+        let vi = (i * 2) as u32;
+        mesh.colored_vertex(egui::Pos2::new(up.x, y_top), top_c);
+        mesh.colored_vertex(egui::Pos2::new(lo.x, y_bot), bot_c);
         if i > 0 {
             let prev = vi - 2;
             mesh.add_triangle(prev, prev + 1, vi);
@@ -1110,6 +1243,33 @@ fn clean_app_display(name: &str) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GraphMode {
+    Speed,
+    Data,
+}
+
+impl GraphMode {
+    fn label(self) -> &'static str {
+        match self {
+            GraphMode::Speed => "Speed",
+            GraphMode::Data => "Data",
+        }
+    }
+    fn pref_str(self) -> &'static str {
+        match self {
+            GraphMode::Speed => "speed",
+            GraphMode::Data => "data",
+        }
+    }
+    fn from_pref(s: &str) -> Self {
+        match s.trim() {
+            "data" => GraphMode::Data,
+            _ => GraphMode::Speed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SpeedUnit {
     BytesPerSec,
     BitsPerSec,
@@ -1209,6 +1369,22 @@ fn fmt_speed_compact(bytes_per_sec: f64, unit: SpeedUnit) -> String {
     format!("{} {}", fmt_axis_num(v / divisor), suffix)
 }
 
+fn fmt_volume_compact(bytes: f64) -> String {
+    let v = bytes.max(0.0);
+    let (divisor, suffix) = if v >= 1.0e12 {
+        (1.0e12, "TB")
+    } else if v >= 1.0e9 {
+        (1.0e9, "GB")
+    } else if v >= 1.0e6 {
+        (1.0e6, "MB")
+    } else if v >= 1.0e3 {
+        (1.0e3, "KB")
+    } else {
+        (1.0, "B")
+    };
+    format!("{} {}", fmt_axis_num(v / divisor), suffix)
+}
+
 fn compute_y_axis_top(y_max_bps: f64, unit: SpeedUnit, target_ticks: usize) -> f64 {
     let factor = unit.factor();
     let target_disp = (y_max_bps * 1.25 * factor).max(1000.0 * factor);
@@ -1257,6 +1433,37 @@ fn compute_y_axis_ticks(
         let lbl = format!("{} {}", fmt_axis_num(dv / divisor), suffix);
         ticks.push((dv / factor, lbl));
         dv += step_disp;
+    }
+    ticks
+}
+
+fn compute_y_axis_volume_top(y_max_bytes: f64, target_ticks: usize) -> f64 {
+    let target = (y_max_bytes * 1.10).max(1000.0);
+    let step = nice_step(target / target_ticks.max(2) as f64);
+    (target / step).ceil() * step
+}
+
+/// Generate clean single-unit cumulative volume ticks (`(bytes, label)`), e.g.
+/// `["50 MB", "100 MB", "150 MB", "200 MB"]` without trailing `.00` noise.
+fn compute_y_axis_volume_ticks(y_top_bytes: f64, target_ticks: usize) -> Vec<(f64, String)> {
+    let top = y_top_bytes.max(100.0);
+    let step = nice_step(top / target_ticks.max(2) as f64);
+    let (divisor, suffix) = if top >= 1.0e12 {
+        (1.0e12, "TB")
+    } else if top >= 1.0e9 {
+        (1.0e9, "GB")
+    } else if top >= 1.0e6 {
+        (1.0e6, "MB")
+    } else if top >= 1.0e3 {
+        (1.0e3, "KB")
+    } else {
+        (1.0, "B")
+    };
+    let mut ticks = Vec::new();
+    let mut v = step;
+    while v <= top * 1.02 && ticks.len() < 16 {
+        ticks.push((v, format!("{} {}", fmt_axis_num(v / divisor), suffix)));
+        v += step;
     }
     ticks
 }
@@ -2521,6 +2728,109 @@ fn pivot(traffic: &TrafficData, in_c: egui::Color32, out_c: egui::Color32) -> Pi
     p
 }
 
+/// Build stacked cumulative `(cum_down, cum_total, peak_total)` series in total bytes
+/// across `[view_x0 .. view_x1]` from bytes/sec display buckets.
+fn build_cumulative_series(
+    down_bps: &[[f64; 2]],
+    up_bps: &[[f64; 2]],
+    bucket: f64,
+    view_x0: f64,
+    view_x1: f64,
+) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, f64) {
+    let n = down_bps.len().min(up_bps.len());
+    if n == 0 {
+        return (Vec::new(), Vec::new(), 0.0);
+    }
+    let scale = bucket.max(1.0);
+    let mut cum_dn = Vec::with_capacity(n);
+    let mut cum_tot = Vec::with_capacity(n);
+    let mut acc_dn = 0.0_f64;
+    let mut acc_up = 0.0_f64;
+    let eps = scale * 0.5;
+    for i in 0..n {
+        let ts = down_bps[i][0];
+        if ts < view_x0 - eps || ts > view_x1 + eps {
+            continue;
+        }
+        acc_dn += down_bps[i][1].max(0.0) * scale;
+        acc_up += up_bps[i][1].max(0.0) * scale;
+        cum_dn.push([ts, acc_dn]);
+        cum_tot.push([ts, acc_dn + acc_up]);
+    }
+    let peak = cum_tot.last().map(|p| p[1]).unwrap_or(0.0);
+    (cum_dn, cum_tot, peak)
+}
+
+/// Monotone cubic Hermite interpolation (Fritsch-Carlson) for cumulative ramps:
+/// smoothly rounds corners while guaranteeing non-decreasing output with zero overshoot.
+fn smooth_monotonic(pts: &[[f64; 2]], max_out: usize) -> Vec<[f64; 2]> {
+    let n = pts.len();
+    if n < 2 {
+        return pts.to_vec();
+    }
+    let steps = ((max_out / (n - 1).max(1)).max(1)).min(10);
+    if steps <= 1 {
+        return pts.to_vec();
+    }
+    let mut deltas = vec![0.0_f64; n - 1];
+    for i in 0..(n - 1) {
+        let dx = (pts[i + 1][0] - pts[i][0]).max(1e-9);
+        deltas[i] = ((pts[i + 1][1] - pts[i][1]) / dx).max(0.0);
+    }
+    let mut m = vec![0.0_f64; n];
+    m[0] = deltas[0];
+    m[n - 1] = deltas[n - 2];
+    for i in 1..(n - 1) {
+        if deltas[i - 1] <= 0.0 || deltas[i] <= 0.0 {
+            m[i] = 0.0;
+        } else {
+            m[i] = 0.5 * (deltas[i - 1] + deltas[i]);
+        }
+    }
+    for i in 0..(n - 1) {
+        let d = deltas[i];
+        if d <= 0.0 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / d;
+            let b = m[i + 1] / d;
+            let norm2 = a * a + b * b;
+            if norm2 > 9.0 {
+                let t = 3.0 / norm2.sqrt();
+                m[i] = t * a * d;
+                m[i + 1] = t * b * d;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity((n - 1) * steps + 1);
+    let mut running_max = pts[0][1];
+    for i in 0..(n - 1) {
+        let x0 = pts[i][0];
+        let x1 = pts[i + 1][0];
+        let y0 = pts[i][1];
+        let y1 = pts[i + 1][1];
+        let h = x1 - x0;
+        for s in 0..steps {
+            let u = s as f64 / steps as f64;
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+            let h10 = u3 - 2.0 * u2 + u;
+            let h01 = -2.0 * u3 + 3.0 * u2;
+            let h11 = u3 - u2;
+            let y = (h00 * y0 + h10 * h * m[i] + h01 * y1 + h11 * h * m[i + 1])
+                .clamp(y0, y1)
+                .max(running_max);
+            running_max = y;
+            out.push([x0 + h * u, y]);
+        }
+    }
+    let last = pts[n - 1];
+    out.push([last[0], last[1].max(running_max)]);
+    out
+}
+
 // ---- procedural country flags (painted shapes only: zero RAM/storage cost) ----
 
 /// True when we can draw a small flag for this ISO-3166 alpha-2 code.
@@ -3232,6 +3542,7 @@ struct PacketlyApp {
     zoom: f32,
     theme_kind: ThemeKind,
     speed_unit: SpeedUnit,
+    graph_mode: GraphMode,
     snap: Arc<Mutex<Arc<Snapshot>>>,
     tx: std::sync::mpsc::Sender<UiMsg>,
     cache: Mutex<ChartCache>,
@@ -3244,6 +3555,7 @@ struct PacketlyApp {
     quota_err: Option<String>,
     auto_scale: bool,
     scale_cap: f64,
+    data_scale_cap: f64,
     show_scale: bool,
     sel_drag: Option<(f64, f64)>,
     sel_drag_start_px: Option<f32>,
@@ -3304,11 +3616,7 @@ impl PacketlyApp {
     }
 
     fn theme(&self) -> Theme {
-        match self.theme_kind {
-            ThemeKind::Dark => Theme::dark(),
-            ThemeKind::Light => Theme::light(),
-            ThemeKind::Elite => Theme::elite(),
-        }
+        Theme::for_kind(self.theme_kind)
     }
 
     fn apply_visuals(ctx: &egui::Context, t: &Theme) {
@@ -3347,18 +3655,16 @@ impl PacketlyApp {
         let _ = std::fs::write(
             prefs_file(),
             format!(
-                "dark={}\nzoom={}\nautoscale={}\nscalecap={}\nstartmin={}\ntheme={}\nspeedunit={}",
-                self.theme_kind == ThemeKind::Dark,
+                "dark={}\nzoom={}\nautoscale={}\nscalecap={}\ndatacap={}\nstartmin={}\ntheme={}\nspeedunit={}\ngraphmode={}",
+                self.theme_kind != ThemeKind::Light,
                 self.zoom,
                 self.auto_scale as i32,
                 self.scale_cap,
+                self.data_scale_cap,
                 self.start_minimized as i32,
-                match self.theme_kind {
-                    ThemeKind::Dark => "dark",
-                    ThemeKind::Light => "light",
-                    ThemeKind::Elite => "elite",
-                },
+                self.theme_kind.pref_str(),
                 self.speed_unit.pref_str(),
+                self.graph_mode.pref_str(),
             ),
         );
     }
@@ -4330,6 +4636,8 @@ impl PacketlyApp {
                 ui.horizontal(|ui| {
                     let lbl = if self.auto_scale {
                         "Auto-scale".to_string()
+                    } else if self.graph_mode == GraphMode::Data {
+                        format!("cap {}", fmt_volume_compact(self.data_scale_cap))
                     } else {
                         format!("cap {}", fmt_speed_compact(self.scale_cap, self.speed_unit))
                     };
@@ -4366,34 +4674,64 @@ impl PacketlyApp {
                                         egui::ScrollArea::vertical()
                                             .max_height(240.0)
                                             .show(ui, |ui| {
-                                                for val in [
-                                                    50_000.0_f64,
-                                                    100_000.0,
-                                                    250_000.0,
-                                                    500_000.0,
-                                                    1_000_000.0,
-                                                    2_000_000.0,
-                                                    5_000_000.0,
-                                                    10_000_000.0,
-                                                    25_000_000.0,
-                                                    50_000_000.0,
-                                                    100_000_000.0,
-                                                    250_000_000.0,
-                                                    500_000_000.0,
-                                                    1_000_000_000.0,
-                                                    2_000_000_000.0,
-                                                    5_000_000_000.0,
-                                                ] {
-                                                    if ui
-                                                        .selectable_label(
-                                                            (self.scale_cap - val).abs() < 1.0,
-                                                            fmt_speed_compact(val, self.speed_unit),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.scale_cap = val;
-                                                        self.show_scale = false;
-                                                        self.save_prefs();
+                                                if self.graph_mode == GraphMode::Data {
+                                                    for val in [
+                                                        10_000_000.0_f64,
+                                                        25_000_000.0,
+                                                        50_000_000.0,
+                                                        100_000_000.0,
+                                                        200_000_000.0,
+                                                        500_000_000.0,
+                                                        1_000_000_000.0,
+                                                        2_000_000_000.0,
+                                                        5_000_000_000.0,
+                                                        10_000_000_000.0,
+                                                        25_000_000_000.0,
+                                                        50_000_000_000.0,
+                                                        100_000_000_000.0,
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                (self.data_scale_cap - val).abs() < 1.0,
+                                                                fmt_volume_compact(val),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.data_scale_cap = val;
+                                                            self.show_scale = false;
+                                                            self.save_prefs();
+                                                        }
+                                                    }
+                                                } else {
+                                                    for val in [
+                                                        50_000.0_f64,
+                                                        100_000.0,
+                                                        250_000.0,
+                                                        500_000.0,
+                                                        1_000_000.0,
+                                                        2_000_000.0,
+                                                        5_000_000.0,
+                                                        10_000_000.0,
+                                                        25_000_000.0,
+                                                        50_000_000.0,
+                                                        100_000_000.0,
+                                                        250_000_000.0,
+                                                        500_000_000.0,
+                                                        1_000_000_000.0,
+                                                        2_000_000_000.0,
+                                                        5_000_000_000.0,
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                (self.scale_cap - val).abs() < 1.0,
+                                                                fmt_speed_compact(val, self.speed_unit),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.scale_cap = val;
+                                                            self.show_scale = false;
+                                                            self.save_prefs();
+                                                        }
                                                     }
                                                 }
                                             });
@@ -4414,6 +4752,70 @@ impl PacketlyApp {
                             }
                         }
                     }
+
+                    // Compact [ Speed | Data ] segmented toggle beside Auto-scale
+                    ui.add_space(6.0);
+                    let dark_t = t.text.r() > 128;
+                    let seg_bg = if dark_t {
+                        srgb_alpha(t.text, 0.06)
+                    } else {
+                        t.card2
+                    };
+                    let seg_active = srgb_alpha(t.in_c, if dark_t { 0.28 } else { 0.16 });
+                    let seg_stroke = srgb_alpha(t.in_c, 0.55);
+                    egui::Frame::none()
+                        .fill(seg_bg)
+                        .rounding(6.0_f32)
+                        .stroke(egui::Stroke::new(1.0_f32, t.border))
+                        .inner_margin(egui::Margin::symmetric(2.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for mode in [GraphMode::Speed, GraphMode::Data] {
+                                let active = self.graph_mode == mode;
+                                let g = ui.painter().layout_no_wrap(
+                                    mode.label().to_string(),
+                                    egui::FontId::proportional(11.0),
+                                    if active { t.text } else { t.dim },
+                                );
+                                let (pr, presp_m) = ui.allocate_exact_size(
+                                    egui::vec2(g.size().x + 14.0, 19.0),
+                                    egui::Sense::click(),
+                                );
+                                if presp_m.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if active {
+                                    ui.painter().rect_filled(pr, 4.5_f32, seg_active);
+                                    ui.painter().rect_stroke(
+                                        pr,
+                                        4.5_f32,
+                                        egui::Stroke::new(1.0_f32, seg_stroke),
+                                    );
+                                } else if presp_m.hovered() {
+                                    ui.painter().rect_filled(
+                                        pr,
+                                        4.5_f32,
+                                        srgb_alpha(t.text, 0.06),
+                                    );
+                                }
+                                ui.painter().galley(
+                                    egui::Pos2::new(
+                                        pr.center().x - g.size().x * 0.5,
+                                        pr.center().y - g.size().y * 0.5,
+                                    ),
+                                    g,
+                                    t.text,
+                                );
+                                if presp_m.clicked() && self.graph_mode != mode {
+                                    self.graph_mode = mode;
+                                    self.save_prefs();
+                                }
+                                presp_m.on_hover_text(match mode {
+                                    GraphMode::Speed => "Live throughput speed (MB/s or Mbps)",
+                                    GraphMode::Data => "Cumulative Download + Upload total across this window",
+                                });
+                            }
+                        });
                 });
 
                 egui::Frame::none()
@@ -4515,13 +4917,60 @@ impl PacketlyApp {
                                 } else {
                                     (base_x0, base_x1)
                                 };
-                                let y_top = self.anim_y_top.max(1000.0);
+                                let is_data_mode = self.graph_mode == GraphMode::Data;
+                                let (cum_dn_pts, cum_tot_pts, cum_peak) = if is_data_mode
+                                    && p.series.len() >= 2
+                                {
+                                    let (raw_dn, raw_tot, pk) = build_cumulative_series(
+                                        &p.series[1].points,
+                                        &p.series[0].points,
+                                        p.bucket,
+                                        view_x0,
+                                        view_x1,
+                                    );
+                                    let data_cap = if self.auto_scale {
+                                        f64::INFINITY
+                                    } else {
+                                        self.data_scale_cap
+                                    };
+                                    let sm_dn: Vec<[f64; 2]> = smooth_monotonic(&raw_dn, 1200)
+                                        .into_iter()
+                                        .map(|pt| [pt[0], pt[1].min(data_cap)])
+                                        .collect();
+                                    let sm_tot: Vec<[f64; 2]> = smooth_monotonic(&raw_tot, 1200)
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, pt)| {
+                                            let lo = sm_dn.get(i).map(|d| d[1]).unwrap_or(0.0);
+                                            [pt[0], pt[1].min(data_cap).max(lo)]
+                                        })
+                                        .collect();
+                                    (sm_dn, sm_tot, pk)
+                                } else {
+                                    (Vec::new(), Vec::new(), 0.0)
+                                };
+
+                                let (y_top, y_ticks) = if is_data_mode {
+                                    let dt = if self.auto_scale {
+                                        compute_y_axis_volume_top(cum_peak, 4)
+                                    } else {
+                                        self.data_scale_cap.max(1000.0)
+                                    };
+                                    (dt, compute_y_axis_volume_ticks(dt, 4))
+                                } else {
+                                    let st = self.anim_y_top.max(1000.0);
+                                    (st, compute_y_axis_ticks(target_y_top, self.speed_unit, 4))
+                                };
                                 let cur_k = self.anim_k;
 
-                                let visible_series: Vec<Vec<[f64; 2]>> = rendered
-                                    .iter()
-                                    .map(|pts| clip_and_scale(pts, view_x0, view_x1, cur_k, cap))
-                                    .collect();
+                                let visible_series: Vec<Vec<[f64; 2]>> = if is_data_mode {
+                                    Vec::new()
+                                } else {
+                                    rendered
+                                        .iter()
+                                        .map(|pts| clip_and_scale(pts, view_x0, view_x1, cur_k, cap))
+                                        .collect()
+                                };
 
                                 let plot = Plot::new("traffic")
                                     .x_axis_formatter(|_, _| String::new())
@@ -4557,9 +5006,9 @@ impl PacketlyApp {
 
                                     // Layer 1: Subtle vertical + horizontal gridlines BEHIND curves
                                     let vgrid = match self.theme_kind {
-                                        ThemeKind::Elite => srgb_alpha(egui::Color32::WHITE, 0.022),
-                                        ThemeKind::Dark => srgb_alpha(egui::Color32::WHITE, 0.032),
-                                        ThemeKind::Light => srgb_alpha(egui::Color32::WHITE, 0.30),
+                                        ThemeKind::Light => srgb_alpha(egui::Color32::from_rgb(15, 23, 42), 0.05),
+                                        ThemeKind::Elite => srgb_alpha(egui::Color32::WHITE, 0.025),
+                                        _ => srgb_alpha(egui::Color32::WHITE, 0.032),
                                     };
                                     let x_ticks = time_ticks(view_x0, view_x1, x_step);
                                     for &ts in &x_ticks {
@@ -4572,8 +5021,6 @@ impl PacketlyApp {
                                             egui::Stroke::new(1.0_f32, vgrid),
                                         );
                                     }
-                                    let y_ticks =
-                                        compute_y_axis_ticks(target_y_top, self.speed_unit, 4);
                                     let mut y_labels: Vec<(String, f32)> = Vec::new();
                                     for (yv, lbl) in y_ticks {
                                         let py = presp.transform.position_from_point_y(yv);
@@ -4589,16 +5036,16 @@ impl PacketlyApp {
                                         }
                                     }
 
-                                    // Layer 2: Rich vertical linear-gradient area fills (0.34 -> 0.07)
+                                    // Layer 2 & 3: Area fills + crisp strokes
                                     let base_y = presp
                                         .transform
                                         .position_from_point_y(0.0)
                                         .min(rect.bottom());
                                     let (a_top, a_bot) =
-                                        if dark_theme { (0.34, 0.07) } else { (0.42, 0.14) };
-                                    let screen_series: Vec<Vec<egui::Pos2>> = visible_series
-                                        .iter()
-                                        .map(|pts| {
+                                        if dark_theme { (0.38, 0.08) } else { (0.36, 0.10) };
+
+                                    if is_data_mode {
+                                        let to_screen = |pts: &[[f64; 2]]| -> Vec<egui::Pos2> {
                                             pts.iter()
                                                 .map(|pt| {
                                                     egui::Pos2::new(
@@ -4611,27 +5058,74 @@ impl PacketlyApp {
                                                     )
                                                 })
                                                 .collect()
-                                        })
-                                        .collect();
-                                    for (s, spts) in p.series.iter().zip(screen_series.iter()) {
+                                        };
+                                        let s_dn = to_screen(&cum_dn_pts);
+                                        let s_tot = to_screen(&cum_tot_pts);
                                         paint_gradient_fill(
                                             &painter,
-                                            spts,
-                                            s.color,
+                                            &s_dn,
+                                            t.in_c,
                                             rect.top(),
                                             base_y,
                                             a_top,
                                             a_bot,
                                         );
-                                    }
-
-                                    // Layer 3: Crisp strokes cleanly on top of fills
-                                    for (s, spts) in p.series.iter().zip(screen_series.iter()) {
-                                        if spts.len() >= 2 {
+                                        paint_stacked_band_fill(
+                                            &painter,
+                                            &s_dn,
+                                            &s_tot,
+                                            t.out_c,
+                                            a_top,
+                                            a_bot * 1.8,
+                                        );
+                                        if s_dn.len() >= 2 {
                                             painter.add(egui::Shape::line(
-                                                spts.clone(),
-                                                egui::Stroke::new(1.7_f32, s.color),
+                                                s_dn,
+                                                egui::Stroke::new(1.9_f32, t.in_c),
                                             ));
+                                        }
+                                        if s_tot.len() >= 2 {
+                                            painter.add(egui::Shape::line(
+                                                s_tot,
+                                                egui::Stroke::new(1.9_f32, t.out_c),
+                                            ));
+                                        }
+                                    } else {
+                                        let screen_series: Vec<Vec<egui::Pos2>> = visible_series
+                                            .iter()
+                                            .map(|pts| {
+                                                pts.iter()
+                                                    .map(|pt| {
+                                                        egui::Pos2::new(
+                                                            presp
+                                                                .transform
+                                                                .position_from_point_x(pt[0]),
+                                                            presp
+                                                                .transform
+                                                                .position_from_point_y(pt[1]),
+                                                        )
+                                                    })
+                                                    .collect()
+                                            })
+                                            .collect();
+                                        for (s, spts) in p.series.iter().zip(screen_series.iter()) {
+                                            paint_gradient_fill(
+                                                &painter,
+                                                spts,
+                                                s.color,
+                                                rect.top(),
+                                                base_y,
+                                                a_top,
+                                                a_bot,
+                                            );
+                                        }
+                                        for (s, spts) in p.series.iter().zip(screen_series.iter()) {
+                                            if spts.len() >= 2 {
+                                                painter.add(egui::Shape::line(
+                                                    spts.clone(),
+                                                    egui::Stroke::new(1.9_f32, s.color),
+                                                ));
+                                            }
                                         }
                                     }
 
@@ -9291,21 +9785,69 @@ impl PacketlyApp {
                         );
                         ui.horizontal(|ui| {
                             ui.weak("Theme:");
-                            egui::ComboBox::from_id_source("theme_kind")
+                            egui::ComboBox::from_id_salt("theme_kind")
                                 .selected_text(self.theme_kind.label())
-                                .width(130.0)
+                                .width(196.0)
                                 .show_ui(ui, |ui| {
                                     for k in ThemeKind::all() {
-                                        if ui
-                                            .selectable_label(
-                                                self.theme_kind == k,
-                                                k.label(),
-                                            )
-                                            .clicked()
-                                        {
+                                        let th_p = Theme::for_kind(k);
+                                        let sel = self.theme_kind == k;
+                                        let (rr, rresp) = ui.allocate_exact_size(
+                                            egui::vec2(186.0, 22.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if sel {
+                                            ui.painter().rect_filled(
+                                                rr,
+                                                4.0_f32,
+                                                srgb_alpha(t.accent, 0.20),
+                                            );
+                                        } else if rresp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rr,
+                                                4.0_f32,
+                                                srgb_alpha(t.text, 0.08),
+                                            );
+                                        }
+                                        if rresp.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let cy = rr.center().y;
+                                        let sx = rr.left() + 10.0;
+                                        // 3 preview swatch dots: plot_bg, download (purple), upload
+                                        ui.painter().circle_filled(
+                                            egui::Pos2::new(sx, cy),
+                                            4.5_f32,
+                                            th_p.plot_bg,
+                                        );
+                                        ui.painter().circle_stroke(
+                                            egui::Pos2::new(sx, cy),
+                                            4.5_f32,
+                                            egui::Stroke::new(1.0_f32, t.dim),
+                                        );
+                                        ui.painter().circle_filled(
+                                            egui::Pos2::new(sx + 11.0, cy),
+                                            4.5_f32,
+                                            th_p.in_c,
+                                        );
+                                        ui.painter().circle_filled(
+                                            egui::Pos2::new(sx + 22.0, cy),
+                                            4.5_f32,
+                                            th_p.out_c,
+                                        );
+                                        ui.painter().text(
+                                            egui::Pos2::new(sx + 32.0, cy),
+                                            egui::Align2::LEFT_CENTER,
+                                            k.label(),
+                                            egui::FontId::proportional(12.0),
+                                            if sel { t.text } else { t.text },
+                                        );
+                                        if rresp.clicked() {
                                             self.theme_kind = k;
                                             Self::apply_visuals(ctx, &self.theme());
                                             self.save_prefs();
+                                            ui.close_menu();
                                         }
                                     }
                                 });
@@ -9744,11 +10286,13 @@ fn main() -> eframe::Result {
         });
     }
 
-    let mut theme_kind = ThemeKind::Dark;
+    let mut theme_kind = ThemeKind::Obsidian;
     let mut speed_unit = SpeedUnit::BytesPerSec;
+    let mut graph_mode = GraphMode::Speed;
     let mut zoom = 1.0_f32;
     let mut auto_scale = true;
     let mut scale_cap = 1_000_000.0_f64;
+    let mut data_scale_cap = 200_000_000.0_f64;
     let mut start_minimized = false;
     if let Ok(s) = std::fs::read_to_string(prefs_file()) {
         for line in s.lines() {
@@ -9757,7 +10301,7 @@ fn main() -> eframe::Result {
             let v = kv.next().unwrap_or("");
             match k {
                 "dark" => {
-                    if theme_kind == ThemeKind::Dark {
+                    if theme_kind == ThemeKind::Obsidian {
                         theme_kind = if v.trim() != "false" {
                             ThemeKind::Dark
                         } else {
@@ -9768,15 +10312,13 @@ fn main() -> eframe::Result {
                 "zoom" => zoom = v.trim().parse().unwrap_or(1.0),
                 "autoscale" => auto_scale = v.trim() != "0",
                 "scalecap" => scale_cap = v.trim().parse().unwrap_or(1_000_000.0),
+                "datacap" => data_scale_cap = v.trim().parse().unwrap_or(200_000_000.0),
                 "startmin" => start_minimized = v.trim() != "0",
                 "theme" => {
-                    theme_kind = match v.trim() {
-                        "light" => ThemeKind::Light,
-                        "elite" => ThemeKind::Elite,
-                        _ => ThemeKind::Dark,
-                    }
+                    theme_kind = ThemeKind::from_pref(v);
                 }
                 "speedunit" => speed_unit = SpeedUnit::from_pref(v),
+                "graphmode" => graph_mode = GraphMode::from_pref(v),
                 _ => {}
             }
         }
@@ -10312,6 +10854,7 @@ fn main() -> eframe::Result {
                 zoom: zoom0,
                 theme_kind,
                 speed_unit,
+                graph_mode,
                 snap: snap_for_app,
                 tx,
                 cache: Mutex::new(ChartCache {
@@ -10330,6 +10873,7 @@ fn main() -> eframe::Result {
                 quota_err: None,
                 auto_scale,
                 scale_cap,
+                data_scale_cap,
                 show_scale: false,
                 sel_drag: None,
                 sel_drag_start_px: None,
@@ -11041,5 +11585,93 @@ mod tests {
         let peak_dn = p.series[1].points.iter().map(|pt| pt[1]).fold(0.0_f64, f64::max);
         assert!((peak_dn - 1_000_000.0).abs() < 1.0, "down peak = {}", peak_dn);
         assert!((peak_up - 200_000.0).abs() < 1.0, "up peak = {}", peak_up);
+    }
+
+    #[test]
+    fn cumulative_series_accumulates_monotonically_and_stacks_download_and_upload() {
+        // 5 buckets of 60s each: total download = 130 MB, total upload = 50 MB -> stacked total = 180 MB
+        let bucket = 60.0_f64;
+        let dn_bps = vec![
+            [1000.0, 0.0],
+            [1060.0, 50_000_000.0 / 60.0],
+            [1120.0, 0.0],
+            [1180.0, 80_000_000.0 / 60.0],
+            [1240.0, 0.0],
+        ];
+        let up_bps = vec![
+            [1000.0, 0.0],
+            [1060.0, 20_000_000.0 / 60.0],
+            [1120.0, 10_000_000.0 / 60.0],
+            [1180.0, 20_000_000.0 / 60.0],
+            [1240.0, 0.0],
+        ];
+
+        let (cum_dn, cum_tot, peak) =
+            build_cumulative_series(&dn_bps, &up_bps, bucket, 1000.0, 1240.0);
+        assert_eq!(cum_dn.len(), 5);
+        assert_eq!(cum_tot.len(), 5);
+        assert!((cum_dn.last().unwrap()[1] - 130_000_000.0).abs() < 1.0);
+        assert!((cum_tot.last().unwrap()[1] - 180_000_000.0).abs() < 1.0);
+        assert!((peak - 180_000_000.0).abs() < 1.0);
+
+        // Strictly non-decreasing and total >= download at every point
+        for i in 0..cum_dn.len() {
+            assert!(cum_tot[i][1] >= cum_dn[i][1] - 1e-6);
+            if i > 0 {
+                assert!(cum_dn[i][1] >= cum_dn[i - 1][1] - 1e-6);
+                assert!(cum_tot[i][1] >= cum_tot[i - 1][1] - 1e-6);
+            }
+        }
+
+        // Monotonic smoothing must never dip downward (no Catmull-Rom overshoot)
+        let sm = smooth_monotonic(&cum_tot, 64);
+        assert!(sm.len() >= cum_tot.len());
+        for w in sm.windows(2) {
+            assert!(
+                w[1][1] >= w[0][1] - 1e-6,
+                "monotonic smoothing dipped: {} -> {}",
+                w[0][1],
+                w[1][1]
+            );
+        }
+        assert!((sm.last().unwrap()[1] - 180_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn volume_y_axis_formats_clean_single_unit_ticks() {
+        // 130 MB down + 50 MB up = 180 MB -> ceiling 200 MB -> 4 crisp MB ticks
+        let top = compute_y_axis_volume_top(180_000_000.0, 4);
+        assert!((top - 200_000_000.0).abs() < 1.0, "expected 200 MB top, got {}", top);
+        let ticks = compute_y_axis_volume_ticks(top, 4);
+        let labels: Vec<&str> = ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(labels, vec!["50 MB", "100 MB", "150 MB", "200 MB"]);
+
+        // 1.6 GB -> ceiling 2 GB -> single GB unit, no MB jump
+        let gb_top = compute_y_axis_volume_top(1_600_000_000.0, 4);
+        assert!((gb_top - 2_000_000_000.0).abs() < 1.0, "expected 2 GB top, got {}", gb_top);
+        let gb_ticks = compute_y_axis_volume_ticks(gb_top, 4);
+        let gb_labels: Vec<&str> = gb_ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(gb_labels, vec!["0.5 GB", "1 GB", "1.5 GB", "2 GB"]);
+    }
+
+    #[test]
+    fn all_six_themes_round_trip_prefs_and_have_distinct_curves() {
+        let all = ThemeKind::all();
+        assert_eq!(all.len(), 6);
+        for k in all {
+            assert_eq!(ThemeKind::from_pref(k.pref_str()), k);
+            let th = Theme::for_kind(k);
+            // Download (purple) and Upload must be clearly separated in RGB space
+            let dr = (th.in_c.r() as i32 - th.out_c.r() as i32).abs();
+            let dg = (th.in_c.g() as i32 - th.out_c.g() as i32).abs();
+            let db = (th.in_c.b() as i32 - th.out_c.b() as i32).abs();
+            assert!(
+                dr + dg + db >= 140,
+                "theme {:?} curves too close: in={:?} out={:?}",
+                k,
+                th.in_c,
+                th.out_c
+            );
+        }
     }
 }

@@ -7,8 +7,8 @@
 (() => {
   'use strict';
 
-  const DOWN = [122, 84, 235];
-  const UP = [110, 147, 232];
+  const DOWN = [139, 92, 246];
+  const UP = [45, 212, 191];
   const GRID = 'rgba(255,255,255,0.035)';
   const VGRID = 'rgba(255,255,255,0.022)';
   const AXIS = 'rgba(160,172,200,0.8)';

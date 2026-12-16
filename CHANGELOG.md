@@ -2,6 +2,17 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.10.4 — Stacked Cumulative `Speed | Data` Graph Mode & 6 High-Contrast Themes
+
+### User-facing changes
+- **Stacked `Speed | Data` toggle on Traffic Monitor (`packetly-ui`):**
+  - Added a compact **`[ Speed | Data ]`** segmented pill toggle right beside `Auto-scale ▾` (persisted in `ui-prefs.txt` as `graphmode=speed|data`).
+  - **`Speed` mode:** Live throughput curves (`MB/s` or `Mbps`), now with slightly crisper `1.9 px` strokes and brighter top fill opacity so curves pop cleanly off every dark canvas.
+  - **`Data` mode (Stacked Cumulative):** Renders a smooth, monotonic running-total area chart (`build_cumulative_series` + Fritsch-Carlson `smooth_monotonic`) starting from `0` at the left edge of the visible window — Purple **Download** on the bottom (`0 → down_total`) and contrasting **Upload** stacked strictly on top (`down_total → down_total + up_total`) — against a clean single-unit 4-tick volume Y-axis (`50 MB`, `100 MB`, `150 MB`, `200 MB` via `compute_y_axis_volume_ticks`) with independent manual volume caps (`datacap=...`).
+- **6 High-Contrast Themes with Live Swatch Previews (`packetly-ui` & `web/`):**
+  - Expanded Settings → Appearance → **Theme** to 6 curated palettes — **Obsidian (Charcoal)**, **Elite (Navy)**, **Dark (AMOLED)**, **Midnight Forest**, **Sunset Slate**, and **Light** — keeping Purple for Download across every theme and pairing it with high-contrast Teal, Cyan, Emerald Mint, or Coral for Upload so curves never blend into the background or each other.
+  - Added 3 color-swatch dots (`background`, `↓ download`, `↑ upload`) beside each theme in Settings so you can preview every palette before clicking.
+
 ## v1.10.3 — Accurate WAN/LAN Attribution, Unified `/s` Y-Axis, `MB/s` vs `Mbps` Toggle & Purple Elite Graph
 
 ### User-facing changes
