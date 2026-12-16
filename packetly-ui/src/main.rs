@@ -109,9 +109,9 @@ impl Theme {
             dim: egui::Color32::from_rgb(138, 148, 166),
             grid: srgb_alpha(egui::Color32::WHITE, 0.045),
             axis: egui::Color32::from_rgb(144, 154, 172),
-            accent: egui::Color32::from_rgb(45, 212, 191),
+            accent: egui::Color32::from_rgb(103, 232, 249),
             in_c: egui::Color32::from_rgb(139, 92, 246),
-            out_c: egui::Color32::from_rgb(45, 212, 191),
+            out_c: egui::Color32::from_rgb(103, 232, 249),
             danger: egui::Color32::from_rgb(239, 96, 96),
         }
     }

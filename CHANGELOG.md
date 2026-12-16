@@ -2,6 +2,11 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.10.5 — Obsidian Light Cyan Upload Accent
+
+### User-facing changes
+- **Obsidian theme polish (`packetly-ui`):** Updated **Obsidian (Charcoal)**'s Upload and accent color from Teal (`#2DD4BF`) to crisp Light Cyan (`#67E8F9`), giving Obsidian its own distinct high-contrast palette separate from Elite's teal.
+
 ## v1.10.4 — Stacked Cumulative `Speed | Data` Graph Mode & 6 High-Contrast Themes
 
 ### User-facing changes
