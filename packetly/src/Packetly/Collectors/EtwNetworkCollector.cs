@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Runtime.InteropServices;
 using Microsoft.Diagnostics.Tracing;
@@ -220,41 +221,66 @@ internal sealed class EtwNetworkCollector : IDisposable
         return d.ProcessID;
     }
 
+    [ThreadStatic]
+    private static byte[]? _emitScratch;
+
+    /// <summary>
+    /// Parses a Microsoft-Windows-Kernel-Network IPv4/IPv6 Send/Recv payload into
+    /// (pid, size, remote IP, remote port).
+    /// Windows tcpip.sys places the remote peer in daddr/dport on BOTH TCP Send and TCP Recv
+    /// (local endpoint in saddr/sport), whereas UDP Recv places the remote sender in saddr/sport.
+    /// Returns false for invalid/zero-size payloads or same-machine self-to-self traffic (saddr == daddr).
+    /// </summary>
+    internal static bool TryParseEndpoints(
+        ReadOnlySpan<byte> payload,
+        bool isV4,
+        bool isSend,
+        int proto,
+        out int pid,
+        out long size,
+        out IPAddress remote,
+        out int remotePort)
+    {
+        pid = 0;
+        size = 0;
+        remote = IPAddress.None;
+        remotePort = 0;
+
+        int need = isV4 ? 20 : 44;
+        if (payload.Length < need) return false;
+
+        pid = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(0, 4));
+        size = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(4, 4));
+        if (size <= 0) return false;
+
+        var daddr = isV4 ? payload.Slice(8, 4) : payload.Slice(8, 16);
+        var saddr = isV4 ? payload.Slice(12, 4) : payload.Slice(24, 16);
+        if (daddr.SequenceEqual(saddr)) return false;
+
+        // TCP (proto 6) stores remote in daddr:dport on both Send and Recv;
+        // UDP (proto 17) stores remote in daddr:dport on Send and saddr:sport on Recv.
+        bool useDaddr = isSend || proto == 6;
+        remote = new IPAddress(useDaddr ? daddr : saddr);
+        int portOff = isV4 ? (useDaddr ? 16 : 18) : (useDaddr ? 40 : 42);
+        remotePort = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(portOff, 2));
+        return true;
+    }
+
     private static void Emit(Action<FlowEvent> on, TraceEvent d, bool V4, bool isSend, int proto)
     {
-        if (d.EventDataLength < (V4 ? 20 : 44)) return;
+        int need = V4 ? 20 : 44;
+        if (d.EventDataLength < need) return;
 
-        int pid = Marshal.ReadInt32(d.DataStart, 0);
-        long size = unchecked((uint)Marshal.ReadInt32(d.DataStart, 4));
-        if (size <= 0) return;
+        var buf = _emitScratch ??= new byte[44];
+        Marshal.Copy(d.DataStart, buf, 0, need);
+        if (!TryParseEndpoints(buf.AsSpan(0, need), V4, isSend, proto, out int pid, out long size, out var remote, out int remotePort))
+            return;
+
         if (pid == 0) pid = d.ProcessID;
-
-        IPAddress remote;
-        int remotePort;
-        if (V4)
-        {
-            var addr = new byte[4];
-            Marshal.Copy(d.DataStart + (isSend ? 8 : 12), addr, 0, 4);
-            remote = new IPAddress(addr);
-            remotePort = NetPort(d.DataStart + (isSend ? 16 : 18)); // send: dport; recv: sport
-        }
-        else
-        {
-            var addr = new byte[16];
-            Marshal.Copy(d.DataStart + (isSend ? 8 : 24), addr, 0, 16);
-            remote = new IPAddress(addr);
-            remotePort = NetPort(d.DataStart + (isSend ? 40 : 42));
-        }
 
         on(isSend
             ? new FlowEvent(Unix(d.TimeStamp), pid, remote, remotePort, proto, 0, size)
             : new FlowEvent(Unix(d.TimeStamp), pid, remote, remotePort, proto, size, 0));
-    }
-
-    private static int NetPort(IntPtr p)
-    {
-        int v = Marshal.ReadInt16(p) & 0xFFFF;
-        return ((v & 0xFF) << 8) | (v >> 8); // u16 in network byte order
     }
 
     // TraceEvent's TimeStamp carries local-time ticks with Kind=Unspecified.

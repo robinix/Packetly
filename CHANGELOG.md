@@ -2,6 +2,20 @@
 
 All notable changes to Packetly are documented here, including technical handoff notes for the local Windows build/verification agent.
 
+## v1.10.3 — Accurate WAN/LAN Attribution, Unified `/s` Y-Axis, `MB/s` vs `Mbps` Toggle & Purple Elite Graph
+
+### User-facing changes
+- **Fixed WAN/LAN & TCP Receive attribution (`packetly` collector):**
+  - Fixed a critical Windows ETW `tcpip.sys` offset bug in `EtwNetworkCollector` where **TCP Receive** events (`Event 11`/`27`) were reading `saddr`/`sport` (the PC's own local IP and ephemeral port) instead of `daddr`/`dport` (the remote server IP and port), which caused 100% of TCP internet downloads to be misclassified as `LAN` under the local machine's IP and starved WAN Hosts, Countries, and Traffic Types of TCP download bytes. UDP Receive continues to read `saddr`/`sport` accurately.
+  - Filtered same-machine self-to-self packets (`saddr == daddr`) in `EtwNetworkCollector.TryParseEndpoints` so local app-to-app sockets over the machine's own NIC IP are no longer double-counted into `LAN` (real LAN peers like routers/phones continue to be measured accurately).
+- **Unified `/s` speed scale & cleaner Y-axis (`packetly-ui` & `web/`):**
+  - Normalized display-bucket series and selection `Peak` values to bytes/sec across all time ranges (`5m`, `3h`, `24h`, `7d`, `30d`, `All`), removing cryptic bucket-width units like `/m`, `/5m`, and `/30m`.
+  - Locked each Y-axis to **one consistent unit** derived from the ceiling (`compute_y_axis_ticks`), reduced grid density to 4 clean ticks (`0.5 MB/s`, `1 MB/s`, `1.5 MB/s`, `2 MB/s`), stripped trailing `.00` noise, and tucked tight top labels below the top gridline (`y_label_pos`) so the top border never clips them.
+- **Speed unit toggle (`MB/s` vs `Mbps`) in Settings (`packetly-ui`):**
+  - Added **Speed unit** (`Bytes/s (KB/s, MB/s)` or `Bits/s (Kbps, Mbps)`) under Settings → Appearance, persisted in `ui-prefs.txt` (`speedunit=bytes|bits`), updating the Y-axis, scale cap ladder, live/slice speed readouts, and selection `Peak` readout.
+- **Elite theme download color (`packetly-ui` & `web/`):**
+  - Updated Elite theme download stroke, fill, arc, and accents from hot pink (`#E050C8`) to violet/purple (`#7A54EB`).
+
 ## v1.10.2 — Redesigned Graph Selection Popup Card
 
 ### User-facing changes

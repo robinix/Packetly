@@ -103,7 +103,7 @@ impl Theme {
             grid: srgb_alpha(egui::Color32::WHITE, 0.035),
             axis: egui::Color32::from_rgb(132, 143, 168),
             accent: egui::Color32::from_rgb(132, 179, 60),
-            in_c: egui::Color32::from_rgb(224, 80, 200),
+            in_c: egui::Color32::from_rgb(122, 84, 235),
             out_c: egui::Color32::from_rgb(110, 147, 232),
             danger: egui::Color32::from_rgb(230, 100, 90),
         }
@@ -1063,6 +1063,7 @@ fn fmt_b(b: f64) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn bucket_unit(bucket: f64) -> String {
     if bucket <= 1.5 {
         "/s".to_string()
@@ -1081,10 +1082,6 @@ fn bucket_unit(bucket: f64) -> String {
     } else {
         format!("/{}d", (bucket / 86400.0).round() as i64)
     }
-}
-
-fn fmt_b_unit(b: f64, bucket: f64) -> String {
-    format!("{}{}", fmt_b(b), bucket_unit(bucket))
 }
 
 fn clean_app_display(name: &str) -> String {
@@ -1112,11 +1109,166 @@ fn clean_app_display(name: &str) -> String {
     s.to_string()
 }
 
-fn fmt_rate(b: f64, seconds: f64) -> String {
-    if seconds <= 0.0 {
-        return "0 B/s".into();
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpeedUnit {
+    BytesPerSec,
+    BitsPerSec,
+}
+
+impl SpeedUnit {
+    fn all() -> [SpeedUnit; 2] {
+        [SpeedUnit::BytesPerSec, SpeedUnit::BitsPerSec]
     }
-    fmt_b(b / seconds) + "/s"
+    fn label(self) -> &'static str {
+        match self {
+            SpeedUnit::BytesPerSec => "Bytes/s (KB/s, MB/s)",
+            SpeedUnit::BitsPerSec => "Bits/s (Kbps, Mbps)",
+        }
+    }
+    fn pref_str(self) -> &'static str {
+        match self {
+            SpeedUnit::BytesPerSec => "bytes",
+            SpeedUnit::BitsPerSec => "bits",
+        }
+    }
+    fn from_pref(s: &str) -> Self {
+        match s.trim() {
+            "bits" => SpeedUnit::BitsPerSec,
+            _ => SpeedUnit::BytesPerSec,
+        }
+    }
+    fn factor(self) -> f64 {
+        match self {
+            SpeedUnit::BytesPerSec => 1.0,
+            SpeedUnit::BitsPerSec => 8.0,
+        }
+    }
+}
+
+fn fmt_speed(bytes_per_sec: f64, unit: SpeedUnit) -> String {
+    let v = bytes_per_sec.max(0.0) * unit.factor();
+    match unit {
+        SpeedUnit::BytesPerSec => format!("{}/s", fmt_b(v)),
+        SpeedUnit::BitsPerSec => {
+            if v >= 1.0e9 {
+                format!("{:.2} Gbps", v / 1.0e9)
+            } else if v >= 1.0e6 {
+                format!("{:.2} Mbps", v / 1.0e6)
+            } else if v >= 1.0e3 {
+                format!("{:.2} Kbps", v / 1.0e3)
+            } else {
+                format!("{} bps", v.round() as i64)
+            }
+        }
+    }
+}
+
+fn fmt_rate_unit(bytes: f64, seconds: f64, unit: SpeedUnit) -> String {
+    if seconds <= 0.0 {
+        return fmt_speed(0.0, unit);
+    }
+    fmt_speed(bytes / seconds, unit)
+}
+
+fn fmt_axis_num(v: f64) -> String {
+    let s = format!("{:.2}", v);
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn fmt_speed_compact(bytes_per_sec: f64, unit: SpeedUnit) -> String {
+    let v = bytes_per_sec.max(0.0) * unit.factor();
+    let (divisor, suffix) = match unit {
+        SpeedUnit::BytesPerSec => {
+            if v >= 1.0e9 {
+                (1.0e9, "GB/s")
+            } else if v >= 1.0e6 {
+                (1.0e6, "MB/s")
+            } else if v >= 1.0e3 {
+                (1.0e3, "KB/s")
+            } else {
+                (1.0, "B/s")
+            }
+        }
+        SpeedUnit::BitsPerSec => {
+            if v >= 1.0e9 {
+                (1.0e9, "Gbps")
+            } else if v >= 1.0e6 {
+                (1.0e6, "Mbps")
+            } else if v >= 1.0e3 {
+                (1.0e3, "Kbps")
+            } else {
+                (1.0, "bps")
+            }
+        }
+    };
+    format!("{} {}", fmt_axis_num(v / divisor), suffix)
+}
+
+fn compute_y_axis_top(y_max_bps: f64, unit: SpeedUnit, target_ticks: usize) -> f64 {
+    let factor = unit.factor();
+    let target_disp = (y_max_bps * 1.25 * factor).max(1000.0 * factor);
+    let step_disp = nice_step(target_disp / target_ticks.max(2) as f64);
+    let top_disp = (target_disp / step_disp).ceil() * step_disp;
+    top_disp / factor
+}
+
+/// Generate clean single-unit Y-axis ticks (`(bytes_per_sec, label)`) locked to one
+/// unit determined by `y_top_bps` so ticks never jump mid-axis (e.g. KB/s -> MB/s).
+fn compute_y_axis_ticks(
+    y_top_bps: f64,
+    unit: SpeedUnit,
+    target_ticks: usize,
+) -> Vec<(f64, String)> {
+    let factor = unit.factor();
+    let top_disp = (y_top_bps * factor).max(100.0);
+    let step_disp = nice_step(top_disp / target_ticks.max(2) as f64);
+    let (divisor, suffix) = match unit {
+        SpeedUnit::BytesPerSec => {
+            if top_disp >= 1.0e9 {
+                (1.0e9, "GB/s")
+            } else if top_disp >= 1.0e6 {
+                (1.0e6, "MB/s")
+            } else if top_disp >= 1.0e3 {
+                (1.0e3, "KB/s")
+            } else {
+                (1.0, "B/s")
+            }
+        }
+        SpeedUnit::BitsPerSec => {
+            if top_disp >= 1.0e9 {
+                (1.0e9, "Gbps")
+            } else if top_disp >= 1.0e6 {
+                (1.0e6, "Mbps")
+            } else if top_disp >= 1.0e3 {
+                (1.0e3, "Kbps")
+            } else {
+                (1.0, "bps")
+            }
+        }
+    };
+    let mut ticks = Vec::new();
+    let mut dv = step_disp;
+    while dv <= top_disp * 1.02 && ticks.len() < 16 {
+        let lbl = format!("{} {}", fmt_axis_num(dv / divisor), suffix);
+        ticks.push((dv / factor, lbl));
+        dv += step_disp;
+    }
+    ticks
+}
+
+/// Prevent top Y-axis labels from colliding with the top plot border:
+/// when a gridline sits within 18 px of `rect_top`, tuck the label cleanly below it.
+fn y_label_pos(py: f32, rect_top: f32) -> (f32, egui::Align2) {
+    if py < rect_top + 18.0_f32 {
+        (py + 3.0_f32, egui::Align2::LEFT_TOP)
+    } else {
+        (py - 4.0_f32, egui::Align2::LEFT_BOTTOM)
+    }
 }
 
 fn hash_hue(s: &str) -> f32 {
@@ -2336,6 +2488,14 @@ fn pivot(traffic: &TrafficData, in_c: egui::Color32, out_c: egui::Color32) -> Pi
         }
     }
 
+    // Normalize every display bucket to bytes/sec so all time ranges (5m..All)
+    // share one consistent speed scale (never cryptic /m, /5m, or /30m units).
+    let inv_bucket = 1.0 / bucket.max(1.0);
+    for i in 0..n {
+        down[i] *= inv_bucket;
+        up[i] *= inv_bucket;
+    }
+
     // raw display-bucket peak -> basis of the y-scale (on live 1s tier exclude
     // the unflushed tail [n-2..n] so in-progress writes never jitter the Y scale)
     let peak_end = if bucket <= 1.5 && n > 6 { n - 2 } else { n };
@@ -3071,6 +3231,7 @@ struct PacketlyApp {
     period: UsagePeriod,
     zoom: f32,
     theme_kind: ThemeKind,
+    speed_unit: SpeedUnit,
     snap: Arc<Mutex<Arc<Snapshot>>>,
     tx: std::sync::mpsc::Sender<UiMsg>,
     cache: Mutex<ChartCache>,
@@ -3186,7 +3347,7 @@ impl PacketlyApp {
         let _ = std::fs::write(
             prefs_file(),
             format!(
-                "dark={}\nzoom={}\nautoscale={}\nscalecap={}\nstartmin={}\ntheme={}",
+                "dark={}\nzoom={}\nautoscale={}\nscalecap={}\nstartmin={}\ntheme={}\nspeedunit={}",
                 self.theme_kind == ThemeKind::Dark,
                 self.zoom,
                 self.auto_scale as i32,
@@ -3196,7 +3357,8 @@ impl PacketlyApp {
                     ThemeKind::Dark => "dark",
                     ThemeKind::Light => "light",
                     ThemeKind::Elite => "elite",
-                }
+                },
+                self.speed_unit.pref_str(),
             ),
         );
     }
@@ -3597,8 +3759,8 @@ impl PacketlyApp {
                             sd.total_in,
                             sd.total_out,
                             sd.lanwan,
-                            fmt_rate(sd.total_in, sp),
-                            fmt_rate(sd.total_out, sp),
+                            fmt_rate_unit(sd.total_in, sp, self.speed_unit),
+                            fmt_rate_unit(sd.total_out, sp, self.speed_unit),
                         )
                     } else if scrub_zoomed {
                         if let Some(ref tr) = snap.traffic {
@@ -3636,8 +3798,8 @@ impl PacketlyApp {
                             base_in,
                             base_out,
                             base_lanwan,
-                            fmt_rate(base_in, sp),
-                            fmt_rate(base_out, sp),
+                            fmt_rate_unit(base_in, sp, self.speed_unit),
+                            fmt_rate_unit(base_out, sp, self.speed_unit),
                         )
                     } else {
                         (
@@ -3645,8 +3807,8 @@ impl PacketlyApp {
                             base_in,
                             base_out,
                             base_lanwan,
-                            fmt_rate(snap.lanwan.live_in_bps, 1.0),
-                            fmt_rate(snap.lanwan.live_out_bps, 1.0),
+                            fmt_speed(snap.lanwan.live_in_bps, self.speed_unit),
+                            fmt_speed(snap.lanwan.live_out_bps, self.speed_unit),
                         )
                     };
                 let _ = span_secs;
@@ -4165,12 +4327,11 @@ impl PacketlyApp {
                 }
                 let p = self.cache.lock().unwrap().pivot.clone();
 
-                let active_bucket = p.as_ref().map(|pv| pv.bucket).unwrap_or(60.0);
                 ui.horizontal(|ui| {
                     let lbl = if self.auto_scale {
                         "Auto-scale".to_string()
                     } else {
-                        format!("cap {}", fmt_b_unit(self.scale_cap, active_bucket))
+                        format!("cap {}", fmt_speed_compact(self.scale_cap, self.speed_unit))
                     };
                     let resp = ui.button(format!("{lbl} ▾"));
                     let mut just_toggled_scale = false;
@@ -4202,32 +4363,31 @@ impl PacketlyApp {
                                     );
                                     if !self.auto_scale {
                                         ui.separator();
-                                        let unit = bucket_unit(active_bucket);
                                         egui::ScrollArea::vertical()
                                             .max_height(240.0)
                                             .show(ui, |ui| {
-                                                for (lbl2, val) in [
-                                                    ("50 KB", 50_000.0_f64),
-                                                    ("100 KB", 100_000.0),
-                                                    ("250 KB", 250_000.0),
-                                                    ("500 KB", 500_000.0),
-                                                    ("1 MB", 1_000_000.0),
-                                                    ("2 MB", 2_000_000.0),
-                                                    ("5 MB", 5_000_000.0),
-                                                    ("10 MB", 10_000_000.0),
-                                                    ("25 MB", 25_000_000.0),
-                                                    ("50 MB", 50_000_000.0),
-                                                    ("100 MB", 100_000_000.0),
-                                                    ("250 MB", 250_000_000.0),
-                                                    ("500 MB", 500_000_000.0),
-                                                    ("1 GB", 1_000_000_000.0),
-                                                    ("2 GB", 2_000_000_000.0),
-                                                    ("5 GB", 5_000_000_000.0),
+                                                for val in [
+                                                    50_000.0_f64,
+                                                    100_000.0,
+                                                    250_000.0,
+                                                    500_000.0,
+                                                    1_000_000.0,
+                                                    2_000_000.0,
+                                                    5_000_000.0,
+                                                    10_000_000.0,
+                                                    25_000_000.0,
+                                                    50_000_000.0,
+                                                    100_000_000.0,
+                                                    250_000_000.0,
+                                                    500_000_000.0,
+                                                    1_000_000_000.0,
+                                                    2_000_000_000.0,
+                                                    5_000_000_000.0,
                                                 ] {
                                                     if ui
                                                         .selectable_label(
                                                             (self.scale_cap - val).abs() < 1.0,
-                                                            format!("{}{}", lbl2, unit),
+                                                            fmt_speed_compact(val, self.speed_unit),
                                                         )
                                                         .clicked()
                                                     {
@@ -4326,12 +4486,10 @@ impl PacketlyApp {
                                     (rd.series.clone(), rd.target_k)
                                 };
 
-                                // Scale from the RAW bucket peak (p.y_max): every peak now
-                                // stays faithful to its true raw bucket bytes on the Y-axis.
+                                // Scale from the RAW bucket peak (p.y_max, normalized to bytes/sec)
+                                // using 4 clean single-unit ticks in the active SpeedUnit.
                                 let target_y_top = if self.auto_scale {
-                                    let target = (p.y_max * 1.25).max(1000.0);
-                                    let st = nice_step(target / 8.0);
-                                    (target / st).ceil() * st
+                                    compute_y_axis_top(p.y_max, self.speed_unit, 4)
                                 } else {
                                     self.scale_cap
                                 };
@@ -4357,8 +4515,7 @@ impl PacketlyApp {
                                 } else {
                                     (base_x0, base_x1)
                                 };
-                                let y_top = self.anim_y_top.max(1024.0);
-                                let y_step = nice_step(target_y_top / 8.0);
+                                let y_top = self.anim_y_top.max(1000.0);
                                 let cur_k = self.anim_k;
 
                                 let visible_series: Vec<Vec<[f64; 2]>> = rendered
@@ -4415,9 +4572,10 @@ impl PacketlyApp {
                                             egui::Stroke::new(1.0_f32, vgrid),
                                         );
                                     }
-                                    let mut y_labels: Vec<(f64, f32)> = Vec::new();
-                                    let mut yv = y_step;
-                                    while yv <= y_top * 1.02 {
+                                    let y_ticks =
+                                        compute_y_axis_ticks(target_y_top, self.speed_unit, 4);
+                                    let mut y_labels: Vec<(String, f32)> = Vec::new();
+                                    for (yv, lbl) in y_ticks {
                                         let py = presp.transform.position_from_point_y(yv);
                                         if py >= rect.top() && py <= rect.bottom() {
                                             painter.line_segment(
@@ -4427,11 +4585,8 @@ impl PacketlyApp {
                                                 ],
                                                 egui::Stroke::new(1.0_f32, t.grid),
                                             );
-                                            if py >= rect.top() + 10.0 {
-                                                y_labels.push((yv, py));
-                                            }
+                                            y_labels.push((lbl, py));
                                         }
-                                        yv += y_step;
                                     }
 
                                     // Layer 2: Rich vertical linear-gradient area fills (0.34 -> 0.07)
@@ -4480,12 +4635,13 @@ impl PacketlyApp {
                                         }
                                     }
 
-                                    // Layer 4: Axis labels (Y on top-left with interval unit, X cleanly in bottom strip)
-                                    for (yv, py) in y_labels {
+                                    // Layer 4: Axis labels (single-unit /s Y labels without top-border clipping, X cleanly in bottom strip)
+                                    for (lbl, py) in y_labels {
+                                        let (ly, align) = y_label_pos(py, rect.top());
                                         label_painter.text(
-                                            egui::Pos2::new(rect.left() + 6.0, py - 4.0),
-                                            egui::Align2::LEFT_BOTTOM,
-                                            fmt_b_unit(yv, p.bucket),
+                                            egui::Pos2::new(rect.left() + 6.0, ly),
+                                            align,
+                                            lbl,
                                             egui::FontId::proportional(11.0),
                                             t.axis,
                                         );
@@ -4812,9 +4968,9 @@ impl PacketlyApp {
                                                                         egui::RichText::new(
                                                                             format!(
                                                                                 "Peak {}",
-                                                                                fmt_b_unit(
+                                                                                fmt_speed(
                                                                                     sel_peak,
-                                                                                    p.bucket
+                                                                                    self.speed_unit
                                                                                 )
                                                                             ),
                                                                         )
@@ -8948,9 +9104,7 @@ impl PacketlyApp {
         let _ = rendered;
 
         let target_y_top = if self.auto_scale {
-            let target = (p.y_max * 1.25).max(1000.0);
-            let st = nice_step(target / 8.0);
-            (target / st).ceil() * st
+            compute_y_axis_top(p.y_max, self.speed_unit, 4)
         } else {
             self.scale_cap
         };
@@ -9172,6 +9326,23 @@ impl PacketlyApp {
                                         {
                                             self.zoom = z;
                                             ctx.set_zoom_factor(z);
+                                            self.save_prefs();
+                                        }
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.weak("Speed unit:");
+                            egui::ComboBox::from_id_salt("settings_speed_unit")
+                                .selected_text(self.speed_unit.label())
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for u in SpeedUnit::all() {
+                                        if ui
+                                            .selectable_label(self.speed_unit == u, u.label())
+                                            .clicked()
+                                        {
+                                            self.speed_unit = u;
                                             self.save_prefs();
                                         }
                                     }
@@ -9574,6 +9745,7 @@ fn main() -> eframe::Result {
     }
 
     let mut theme_kind = ThemeKind::Dark;
+    let mut speed_unit = SpeedUnit::BytesPerSec;
     let mut zoom = 1.0_f32;
     let mut auto_scale = true;
     let mut scale_cap = 1_000_000.0_f64;
@@ -9604,6 +9776,7 @@ fn main() -> eframe::Result {
                         _ => ThemeKind::Dark,
                     }
                 }
+                "speedunit" => speed_unit = SpeedUnit::from_pref(v),
                 _ => {}
             }
         }
@@ -10138,6 +10311,7 @@ fn main() -> eframe::Result {
                 period: UsagePeriod::Today,
                 zoom: zoom0,
                 theme_kind,
+                speed_unit,
                 snap: snap_for_app,
                 tx,
                 cache: Mutex::new(ChartCache {
@@ -10814,5 +10988,58 @@ mod tests {
             classify_sel_host("8.8.8.8", Some("ZZ")),
             (RowIcon::Globe, "8.8.8.8".into())
         );
+    }
+
+    #[test]
+    fn y_axis_uses_single_speed_unit_without_trailing_zeros_or_top_clip() {
+        // 1. 2 MB/s ceiling -> single MB/s unit, 4 clean ticks, no KB/s jump, no .00 noise
+        let mb_ticks = compute_y_axis_ticks(2_000_000.0, SpeedUnit::BytesPerSec, 4);
+        let mb_labels: Vec<&str> = mb_ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(mb_labels, vec!["0.5 MB/s", "1 MB/s", "1.5 MB/s", "2 MB/s"]);
+        assert!((mb_ticks[0].0 - 500_000.0).abs() < 1e-6);
+        assert!((mb_ticks[3].0 - 2_000_000.0).abs() < 1e-6);
+
+        // 2. 2.5 MB/s ceiling in Bits/s (20 Mbps) -> clean 5/10/15/20 Mbps ticks
+        let bit_ticks = compute_y_axis_ticks(2_500_000.0, SpeedUnit::BitsPerSec, 4);
+        let bit_labels: Vec<&str> = bit_ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(bit_labels, vec!["5 Mbps", "10 Mbps", "15 Mbps", "20 Mbps"]);
+        assert!((bit_ticks[3].0 - 2_500_000.0).abs() < 1e-6);
+
+        // 3. Speed formatting in both units
+        assert_eq!(fmt_speed(1_500_000.0, SpeedUnit::BytesPerSec), "1.50 MB/s");
+        assert_eq!(fmt_speed(1_500_000.0, SpeedUnit::BitsPerSec), "12.00 Mbps");
+        assert_eq!(fmt_speed(0.0, SpeedUnit::BitsPerSec), "0 bps");
+
+        // 4. Top-border clip guard: tight top gridline places label below line; normal places above
+        let (y_tight, align_tight) = y_label_pos(58.0, 50.0);
+        assert_eq!(align_tight, egui::Align2::LEFT_TOP);
+        assert!(y_tight > 58.0, "tight top label should sit below gridline");
+        let (y_mid, align_mid) = y_label_pos(200.0, 50.0);
+        assert_eq!(align_mid, egui::Align2::LEFT_BOTTOM);
+        assert!(y_mid < 200.0, "normal label should sit above gridline");
+    }
+
+    #[test]
+    fn pivot_normalizes_multi_second_buckets_to_bytes_per_sec() {
+        let tr = TrafficData {
+            tier: "traffic_60s".into(),
+            from: 10_000.0 * 60.0,
+            to: 10_005.0 * 60.0,
+            rows: vec![
+                (10_002.0 * 60.0, 0, 60_000_000.0, 12_000_000.0), // 60 MB down, 12 MB up in 60s -> 1 MB/s, 200 KB/s
+            ],
+            names: HashMap::new(),
+        };
+        let p = pivot(&tr, egui::Color32::WHITE, egui::Color32::WHITE);
+        assert!((p.bucket - 60.0).abs() < 1e-6);
+        assert!(
+            (p.y_max - 1_000_000.0).abs() < 1.0,
+            "expected y_max = 1_000_000 B/s, got {}",
+            p.y_max
+        );
+        let peak_up = p.series[0].points.iter().map(|pt| pt[1]).fold(0.0_f64, f64::max);
+        let peak_dn = p.series[1].points.iter().map(|pt| pt[1]).fold(0.0_f64, f64::max);
+        assert!((peak_dn - 1_000_000.0).abs() < 1.0, "down peak = {}", peak_dn);
+        assert!((peak_up - 200_000.0).abs() < 1.0, "up peak = {}", peak_up);
     }
 }

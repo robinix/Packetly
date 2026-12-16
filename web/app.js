@@ -7,7 +7,7 @@
 (() => {
   'use strict';
 
-  const DOWN = [224, 80, 200];
+  const DOWN = [122, 84, 235];
   const UP = [110, 147, 232];
   const GRID = 'rgba(255,255,255,0.035)';
   const VGRID = 'rgba(255,255,255,0.022)';
@@ -53,18 +53,21 @@
     if (a >= 1e3) return (b / 1e3).toFixed(2) + ' KB';
     return Math.round(b) + ' B';
   }
-  function bucketUnit(bucket) {
-    if (bucket <= 1.5) return '/s';
-    if (bucket < 59.5) return `/${Math.round(bucket)}s`;
-    if (bucket <= 60.5) return '/m';
-    if (bucket < 3599.5) return `/${Math.round(bucket / 60)}m`;
-    if (bucket <= 3600.5) return '/h';
-    if (bucket < 86399.5) return `/${Math.round(bucket / 3600)}h`;
-    if (bucket <= 86400.5) return '/d';
-    return `/${Math.round(bucket / 86400)}d`;
+  function fmtAxisNum(v) {
+    return v.toFixed(2).replace(/\.?0+$/, '') || '0';
   }
-  function fmtBUnit(b, bucket) {
-    return fmtB(b) + bucketUnit(bucket);
+  function computeYAxisTicks(yTopBps, targetTicks) {
+    const top = Math.max(yTopBps, 100);
+    const step = niceStep(top / Math.max(2, targetTicks || 4));
+    const [div, suf] = top >= 1e9 ? [1e9, 'GB/s']
+      : top >= 1e6 ? [1e6, 'MB/s']
+      : top >= 1e3 ? [1e3, 'KB/s']
+      : [1, 'B/s'];
+    const out = [];
+    for (let yv = step; yv <= top * 1.02 && out.length < 16; yv += step) {
+      out.push([yv, `${fmtAxisNum(yv / div)} ${suf}`]);
+    }
+    return out;
   }
   function niceStep(v) {
     if (!(v > 0)) return 1;
@@ -274,8 +277,8 @@
         ts += step;
       }
     }
-    if (opts.gridStep) {
-      for (let yv = opts.gridStep; yv <= yTop * 1.02; yv += opts.gridStep) {
+    if (opts.yTicks) {
+      for (const [yv, lbl] of opts.yTicks) {
         const py = base - (yv / yTop) * ph;
         if (py < top - 4 || py > base) continue;
         ctx.strokeStyle = GRID;
@@ -284,7 +287,7 @@
         ctx.moveTo(left, py);
         ctx.lineTo(left + pw, py);
         ctx.stroke();
-        if (py >= top + 10) yLabelPos.push([yv, py]);
+        yLabelPos.push([lbl, py]);
       }
     }
 
@@ -327,10 +330,18 @@
 
     if (opts.labels !== false) {
       ctx.font = '11px "Segoe UI", system-ui, sans-serif';
-      ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'left';
       ctx.fillStyle = AXIS;
-      for (const [yv, py] of yLabelPos) ctx.fillText(fmtBUnit(yv, opts.bucket || 60), left + 6, py - 4);
+      for (const [lbl, py] of yLabelPos) {
+        if (py < top + 18) {
+          ctx.textBaseline = 'top';
+          ctx.fillText(lbl, left + 6, py + 3);
+        } else {
+          ctx.textBaseline = 'alphabetic';
+          ctx.fillText(lbl, left + 6, py - 4);
+        }
+      }
+      ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'center';
       for (const [ts, px, step] of xTicks) {
         if (px > left + 18 && px < left + pw - 18) {
@@ -536,24 +547,31 @@
     state.data = d;
     const rb = rebinData(d.ts, d.down, d.up, d.bucket);
     const n = rb.ts.length;
+    const invB = 1.0 / Math.max(1.0, rb.bucket);
+    const rbDown = new Float64Array(n);
+    const rbUp = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      rbDown[i] = rb.down[i] * invB;
+      rbUp[i] = rb.up[i] * invB;
+    }
     const x0 = rb.ts[0], x1 = rb.ts[n - 1];
     const peakEnd = rb.bucket <= 1.5 && n > 6 ? n - 2 : n;
     let rawMax = 0;
     for (let i = 0; i < peakEnd; i++) {
-      if (rb.down[i] > rawMax) rawMax = rb.down[i];
-      if (rb.up[i] > rawMax) rawMax = rb.up[i];
+      if (rbDown[i] > rawMax) rawMax = rbDown[i];
+      if (rbUp[i] > rawMax) rawMax = rbUp[i];
     }
 
-    const upPts = smoothSeries(rb.ts, rb.up, rb.bucket, 1400);
-    const downPts = smoothSeries(rb.ts, rb.down, rb.bucket, 1400);
+    const upPts = smoothSeries(rb.ts, rbUp, rb.bucket, 1400);
+    const downPts = smoothSeries(rb.ts, rbDown, rb.bucket, 1400);
     const tailCut = rb.bucket <= 1.5 && n > 6 ? x1 - 2 : Infinity;
     let renderedMax = 0;
     for (const pt of upPts) if (pt[0] <= tailCut && pt[1] > renderedMax) renderedMax = pt[1];
     for (const pt of downPts) if (pt[0] <= tailCut && pt[1] > renderedMax) renderedMax = pt[1];
     const targetK = renderedMax > 0 && rawMax > 0 ? rawMax / renderedMax : 1.0;
 
-    const miniUp = smoothSeries(rb.ts, rb.up, rb.bucket, 420);
-    const miniDown = smoothSeries(rb.ts, rb.down, rb.bucket, 420);
+    const miniUp = smoothSeries(rb.ts, rbUp, rb.bucket, 420);
+    const miniDown = smoothSeries(rb.ts, rbDown, rb.bucket, 420);
     let miniMax = 0;
     for (const pt of miniUp) if (pt[1] > miniMax) miniMax = pt[1];
     for (const pt of miniDown) if (pt[1] > miniMax) miniMax = pt[1];
@@ -606,8 +624,8 @@
 
     const targetYTop = state.autoScale
       ? (() => {
-          const target = Math.max(c.rawMax * 1.25, 1024);
-          const st = niceStep(target / 8);
+          const target = Math.max(c.rawMax * 1.25, 1000);
+          const st = niceStep(target / 4);
           return Math.ceil(target / st) * st;
         })()
       : state.scaleCap;
@@ -679,7 +697,7 @@
     drawChart($('main-chart'), [
       { color: UP, pts: visUp },
       { color: DOWN, pts: visDown },
-    ], { x0: vx0, x1: vx1, yTop: yTop * 1.07, gridStep: niceStep(targetYTop / 8), bucket: c.bucket });
+    ], { x0: vx0, x1: vx1, yTop: yTop * 1.07, yTicks: computeYAxisTicks(targetYTop, 4), bucket: c.bucket });
 
     const miniVisUp = clipAndScale(c.miniUp, vx0, vx1, 1.0, Infinity);
     const miniVisDown = clipAndScale(c.miniDown, vx0, vx1, 1.0, Infinity);
@@ -881,9 +899,8 @@
     scheduleFrame();
   });
   function buildLadder() {
-    const unit = bucketUnit(state.cached ? state.cached.bucket : 60);
     $('scale-ladder').innerHTML = LADDER.map(([lbl, val]) =>
-      `<button data-cap="${val}" class="${Math.abs(state.scaleCap - val) < 1 ? 'sel' : ''}">${lbl}${unit}</button>`
+      `<button data-cap="${val}" class="${Math.abs(state.scaleCap - val) < 1 ? 'sel' : ''}">${lbl}/s</button>`
     ).join('');
   }
   $('scale-ladder').addEventListener('click', (e) => {
@@ -895,10 +912,9 @@
     scheduleFrame();
   });
   function updateScaleBtn() {
-    const unit = bucketUnit(state.cached ? state.cached.bucket : 60);
     $('scale-btn').innerHTML = (state.autoScale
       ? 'Auto-scale'
-      : `cap ${fmtB(state.scaleCap)}${unit}`) + ' <span class="caret">▾</span>';
+      : `cap ${fmtB(state.scaleCap)}/s`) + ' <span class="caret">▾</span>';
   }
   document.addEventListener('click', closeMenus);
 

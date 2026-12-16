@@ -307,6 +307,71 @@ Check("Db muted apps and AlertEngine mute/notification gating work cleanly", () 
     });
 });
 
+Check("EtwNetworkCollector.TryParseEndpoints maps TCP Recv remote correctly and skips self-loopback", () =>
+{
+    static byte[] MakeV4(int pid, uint size, string daddr, string saddr, ushort dport, ushort sport)
+    {
+        var buf = new byte[20];
+        BitConverter.GetBytes(pid).CopyTo(buf, 0);
+        BitConverter.GetBytes(size).CopyTo(buf, 4);
+        IPAddress.Parse(daddr).GetAddressBytes().CopyTo(buf, 8);
+        IPAddress.Parse(saddr).GetAddressBytes().CopyTo(buf, 12);
+        buf[16] = (byte)(dport >> 8); buf[17] = (byte)(dport & 0xFF);
+        buf[18] = (byte)(sport >> 8); buf[19] = (byte)(sport & 0xFF);
+        return buf;
+    }
+
+    static byte[] MakeV6(int pid, uint size, string daddr, string saddr, ushort dport, ushort sport)
+    {
+        var buf = new byte[44];
+        BitConverter.GetBytes(pid).CopyTo(buf, 0);
+        BitConverter.GetBytes(size).CopyTo(buf, 4);
+        IPAddress.Parse(daddr).GetAddressBytes().CopyTo(buf, 8);
+        IPAddress.Parse(saddr).GetAddressBytes().CopyTo(buf, 24);
+        buf[40] = (byte)(dport >> 8); buf[41] = (byte)(dport & 0xFF);
+        buf[42] = (byte)(sport >> 8); buf[43] = (byte)(sport & 0xFF);
+        return buf;
+    }
+
+    // 1. IPv4 TCP Send: remote is daddr:dport
+    var tcpSendV4 = MakeV4(1234, 4096, "172.67.174.116", "192.168.1.3", 443, 54321);
+    AssertTrue(EtwNetworkCollector.TryParseEndpoints(tcpSendV4, true, true, 6, out var pid, out var sz, out var rem, out var port), "tcpSendV4 parsed");
+    AssertEqual(pid, 1234, "tcpSendV4 pid");
+    AssertEqual(sz, 4096L, "tcpSendV4 size");
+    AssertEqual(rem.ToString(), "172.67.174.116", "tcpSendV4 remote");
+    AssertEqual(port, 443, "tcpSendV4 port");
+
+    // 2. IPv4 TCP Recv: Windows tcpip.sys keeps remote in daddr:dport and local in saddr:sport
+    var tcpRecvV4 = MakeV4(1234, 8192, "172.67.174.116", "192.168.1.3", 443, 54321);
+    AssertTrue(EtwNetworkCollector.TryParseEndpoints(tcpRecvV4, true, false, 6, out _, out _, out rem, out port), "tcpRecvV4 parsed");
+    AssertEqual(rem.ToString(), "172.67.174.116", "tcpRecvV4 remote must be WAN server, not local NIC");
+    AssertEqual(port, 443, "tcpRecvV4 remote port must be 443");
+
+    // 3. IPv6 TCP Recv: remote is daddr:dport
+    var tcpRecvV6 = MakeV6(2222, 2048, "2606:4700::1", "fe80::1", 443, 50000);
+    AssertTrue(EtwNetworkCollector.TryParseEndpoints(tcpRecvV6, false, false, 6, out _, out _, out rem, out port), "tcpRecvV6 parsed");
+    AssertEqual(rem.ToString(), "2606:4700::1", "tcpRecvV6 remote");
+    AssertEqual(port, 443, "tcpRecvV6 port");
+
+    // 4. IPv4 UDP Recv: remote sender is saddr:sport
+    var udpRecvV4 = MakeV4(3333, 1200, "192.168.1.3", "5.121.102.169", 55555, 443);
+    AssertTrue(EtwNetworkCollector.TryParseEndpoints(udpRecvV4, true, false, 17, out _, out _, out rem, out port), "udpRecvV4 parsed");
+    AssertEqual(rem.ToString(), "5.121.102.169", "udpRecvV4 remote");
+    AssertEqual(port, 443, "udpRecvV4 port");
+
+    // 5. Real LAN UDP Send to router (saddr != daddr) is preserved
+    var lanUdp = MakeV4(4444, 64, "192.168.1.1", "192.168.1.3", 53, 61000);
+    AssertTrue(EtwNetworkCollector.TryParseEndpoints(lanUdp, true, true, 17, out _, out _, out rem, out port), "lanUdp parsed");
+    AssertEqual(rem.ToString(), "192.168.1.1", "lanUdp router");
+    AssertEqual(port, 53, "lanUdp port");
+
+    // 6. Same-machine self-to-self IPC (saddr == daddr) is skipped for both v4 and v6
+    var selfV4 = MakeV4(5555, 1400, "192.168.1.3", "192.168.1.3", 10001, 62214);
+    AssertTrue(!EtwNetworkCollector.TryParseEndpoints(selfV4, true, false, 17, out _, out _, out _, out _), "selfV4 rejected");
+    var selfV6 = MakeV6(5555, 1400, "fe80::1", "fe80::1", 10001, 62214);
+    AssertTrue(!EtwNetworkCollector.TryParseEndpoints(selfV6, false, true, 6, out _, out _, out _, out _), "selfV6 rejected");
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 
